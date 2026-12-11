@@ -412,13 +412,57 @@ class LibraryManager:
                         )
         return self.get_title_detail(title_id)
 
-    def delete_title(self, title_id: int) -> dict[str, Any]:
+    def delete_title(self, title_id: int, user_id: int | None = None) -> dict[str, Any]:
+        """Delete only the user's library entry and user-scoped progress/sessions, preserving global metadata & other users."""
         with self.db.transaction() as conn:
-            row = self.db.fetchone(conn, "SELECT id, title FROM titles WHERE id = ?", (title_id,))
+            uid = user_id or self.db.get_default_user_id(conn)
+            row = self.db.fetchone(conn, "SELECT id, title, media_type FROM titles WHERE id = ?", (title_id,))
             if not row:
                 raise ValueError(f"Title {title_id} not found")
-            self.db.execute(conn, "DELETE FROM titles WHERE id = ?", (title_id,))
-        return {"deleted": True, "title_id": title_id, "title": row["title"]}
+            li = self.db.fetchone(
+                conn,
+                "SELECT id FROM library_items WHERE user_id = ? AND title_id = ?",
+                (uid, title_id),
+            )
+            if not li:
+                raise ValueError(f"Title '{row['title']}' is not in your library")
+
+            self.db.execute(
+                conn,
+                "DELETE FROM custom_list_items WHERE title_id = ? AND list_id IN (SELECT id FROM custom_lists WHERE user_id = ?)",
+                (title_id, uid),
+            )
+            for table in (
+                "watch_progress",
+                "viewing_events",
+                "watch_sessions",
+                "ratings_reviews",
+                "rewatch_records",
+                "recommendations",
+                "library_items",
+            ):
+                self.db.execute(
+                    conn,
+                    f"DELETE FROM {table} WHERE user_id = ? AND title_id = ?",
+                    (uid, title_id),
+                )
+
+            remaining = self.db.fetchone(
+                conn,
+                "SELECT id FROM library_items WHERE user_id = ? AND title_id = ?",
+                (uid, title_id),
+            )
+            if remaining is not None:
+                raise RuntimeError(f"Failed to verify deletion of '{row['title']}' from library")
+
+        return {
+            "deleted": True,
+            "verified": True,
+            "title_id": title_id,
+            "user_id": uid,
+            "title": row["title"],
+            "media_type": row["media_type"],
+        }
 
     def set_rating_review(
         self, title_id: int, rating: float | None, review_text: str | None, private_notes: str | None, is_spoiler: bool = False, user_id: int | None = None

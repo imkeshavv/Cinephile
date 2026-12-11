@@ -1,0 +1,33 @@
+# Environment & secrets
+.env
+.env.local
+.env.*.local
+
+# Python / Backend
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Local databases & runtime data
+data/*.db
+data/*.sqlite*
+backend/data/*.db
+backend/data/*.sqlite*
+*.db-wal
+*.db-shm
+
+# Node / Frontend
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+
+# Desktop / Tauri
+desktop/src-tauri/target/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

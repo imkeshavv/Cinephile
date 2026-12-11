@@ -16,13 +16,30 @@ class ConversationCommandService:
 
     def execute_command(self, cmd: str, conversation_id: int | None = None, user_id: int | None = None) -> dict[str, Any]:
         if cmd == "exit":
-            self.state.clear_pending(conversation_id)
-            self.state.set_state(ConversationState.IDLE)
+            self.state.clear_all(target_state=ConversationState.IDLE)
+            self.context.clear_context(None)
+            self.context.active_conversation_id = None
             return {
-                "reply": "Current task cancelled, Boss. I'm ready.",
-                "action_taken": "conversation_exit",
+                "reply": "Voice assistant stopped. Goodbye, Boss.",
+                "action_taken": "voice_exit",
+                "conversation_id": None,
+                "data": {
+                    "state": "INACTIVE",
+                    "exit_assistant": True,
+                    "stop_listening": True,
+                    "stop_tts": True,
+                    "close_ws": True,
+                    "reset_conversation": True,
+                    "return_to": "/",
+                },
+            }
+
+        if cmd == "stop_listening":
+            return {
+                "reply": "Microphone paused, Boss.",
+                "action_taken": "stop_listening",
                 "conversation_id": conversation_id,
-                "data": {"state": ConversationState.IDLE.value},
+                "data": {"stop_listening": True},
             }
 
         if cmd == "abort":

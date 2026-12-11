@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import logging
 import os
 import re
 import shutil
@@ -20,8 +21,11 @@ from typing import Any
 from pydantic import BaseModel, Field, validator
 
 from app.services.audio_service import AudioService
+from app.services.command_router_service import CommandRouterService
 from app.services.speech_recognition_service import SpeechRecognitionService
 from app.services.wake_word_service import WakeWordService
+
+logger = logging.getLogger("orbit.voice")
 
 
 class VoiceState(str, Enum):
@@ -206,6 +210,8 @@ class VoiceAssistant:
         self.registry = CommandRegistry()
         self.seen_commands: dict[str, float] = {}
         self._stop_event = threading.Event()
+        self._tts_stop_event = threading.Event()
+        self._session_epoch = 0
         self._worker: threading.Thread | None = None
         self.agent_handler: Any = None
         self.active_conversation_id: int | None = None
@@ -322,11 +328,40 @@ class VoiceAssistant:
 
     def pause(self) -> dict[str, Any]:
         self._stop_event.set()
+        self._tts_stop_event.set()
         self.audio.release_listener()
         with self.lock:
             self.state = VoiceState.PAUSED
             self.error = None
         return self.status()
+
+    def exit_assistant(self) -> dict[str, Any]:
+        """Global high-priority Exit: stop listening, stop TTS, release mic, clear session/context, enter inactive state."""
+        self._stop_event.set()
+        self._tts_stop_event.set()
+        self.audio.release_listener()
+        with self.lock:
+            self._session_epoch += 1
+            self.active_conversation_id = None
+            self.seen_commands.clear()
+            self.state = VoiceState.PAUSED
+            self.error = None
+            self.enqueue(
+                VoiceEvent(
+                    kind="assistant_exit",
+                    payload={
+                        "state": "INACTIVE",
+                        "stop_tts": True,
+                        "stop_listening": True,
+                        "close_ws": True,
+                        "reset_conversation": True,
+                        "return_to": "/",
+                    },
+                )
+            )
+        st = self.status()
+        st["exited"] = True
+        return st
 
     def resume(self) -> dict[str, Any]:
         return self.start()
@@ -478,6 +513,13 @@ class VoiceAssistant:
             self.state = VoiceState.PAUSED
 
     def _speak(self, text: str, piper: str, model_path: Path, sd: Any, sf: Any) -> None:
+        if self._tts_stop_event.is_set() or self._stop_event.is_set():
+            try:
+                sd.stop()
+            except Exception:
+                pass
+            return
+        self._tts_stop_event.clear()
         with self.lock:
             self.state = VoiceState.SPEAKING
         with tempfile.TemporaryDirectory(prefix="orbit-tts-") as temp_dir:
@@ -490,6 +532,8 @@ class VoiceAssistant:
                 timeout=30,
                 check=True,
             )
+            if self._tts_stop_event.is_set() or self._stop_event.is_set():
+                return
             samples, rate = sf.read(str(output), dtype="float32")
             sd.play(samples, rate)
             sd.wait()
@@ -511,22 +555,66 @@ class VoiceAssistant:
         key = re.sub(r"\s+", " ", text.strip().lower())
         if not key:
             raise ValueError("Command text cannot be empty")
+
+        route = CommandRouterService.route(text)
+        logger.info(
+            "[ORBIT:VOICE] recognized_transcript=%r | interpreted_intent=%s | priority=%d | entity=%r",
+            text,
+            route.intent,
+            route.priority,
+            route.entity_query,
+        )
+
+        # Priority 1 global EXIT / STOP_LISTENING always executes immediately, bypassing deduplication & sleep/title matching
+        if route.intent == "EXIT":
+            if self.agent_handler:
+                try:
+                    self.agent_handler(text, conversation_id=self.active_conversation_id, voice_input=True)
+                except Exception:
+                    pass
+            self.exit_assistant()
+            return {
+                "duplicate": False,
+                "exited": True,
+                "recognized_transcript": text,
+                "interpreted_intent": route.intent,
+                "route": route.to_dict(),
+                "command": {"name": "exit_orbit", "parameters": {}},
+                "reply": "Voice assistant stopped. Goodbye, Boss.",
+            }
+
+        if route.intent == "STOP_LISTENING":
+            self.pause()
+            return {
+                "duplicate": False,
+                "recognized_transcript": text,
+                "interpreted_intent": route.intent,
+                "route": route.to_dict(),
+                "command": {"name": "pause_listening", "parameters": {}},
+                "reply": "Microphone paused, Boss.",
+            }
+
         now = time.monotonic()
         self.seen_commands = {item: timestamp for item, timestamp in self.seen_commands.items() if now - timestamp < 3.0}
         if key in self.seen_commands:
-            return {"duplicate": True, "reply": "I already handled that command, Boss."}
+            return {
+                "duplicate": True,
+                "recognized_transcript": text,
+                "interpreted_intent": route.intent,
+                "reply": "I already handled that command, Boss.",
+            }
         self.seen_commands[key] = now
 
         # Handle sleep / wake phrases even when sleeping
         if self.state == VoiceState.SLEEPING or self.wake_word.sleeping:
             if WakeWordService.matches_wake_phrase(text):
                 self.wake()
-                return {"duplicate": False, "command": {"name": "wake_orbit", "parameters": {}}, "reply": "Yo Boss! Systems online. What are we doing today?"}
-            return {"duplicate": False, "sleeping": True, "reply": "ORBIT is in sleep mode. Say 'Yo ORBIT, wake up' to resume."}
+                return {"duplicate": False, "recognized_transcript": text, "interpreted_intent": "WAKE", "command": {"name": "wake_orbit", "parameters": {}}, "reply": "Yo Boss! Systems online. What are we doing today?"}
+            return {"duplicate": False, "sleeping": True, "recognized_transcript": text, "interpreted_intent": "SLEEPING", "reply": "ORBIT is in sleep mode. Say 'Yo ORBIT, wake up' to resume."}
 
         if WakeWordService.matches_sleep_phrase(text):
             self.sleep()
-            return {"duplicate": False, "command": {"name": "sleep_orbit", "parameters": {}}, "reply": "Standing by, Boss. Say 'Yo ORBIT, wake up' anytime."}
+            return {"duplicate": False, "recognized_transcript": text, "interpreted_intent": "SLEEP", "command": {"name": "sleep_orbit", "parameters": {}}, "reply": "Standing by, Boss. Say 'Yo ORBIT, wake up' anytime."}
 
         command = self.registry.parse(text)
         if command is None:
@@ -535,15 +623,35 @@ class VoiceAssistant:
                     result = self.agent_handler(text, conversation_id=self.active_conversation_id, voice_input=True)
                 else:
                     result = self.agent_handler(text, voice_input=True)
+                if result.get("action_taken") == "voice_exit":
+                    self.exit_assistant()
+                    return {
+                        "duplicate": False,
+                        "exited": True,
+                        "recognized_transcript": text,
+                        "interpreted_intent": "EXIT",
+                        "route": route.to_dict(),
+                        "reply": result.get("reply", "Voice assistant stopped. Goodbye, Boss."),
+                        "agent": result,
+                    }
                 self.active_conversation_id = result.get("conversation_id", self.active_conversation_id)
                 return {
                     "duplicate": False,
+                    "recognized_transcript": text,
+                    "interpreted_intent": route.intent,
+                    "route": route.to_dict(),
                     "reply": result.get("reply", "Done, Boss."),
                     "agent": result,
                     "requires_confirmation": result.get("requires_confirmation", False),
                     "confirmation_token": result.get("confirmation_token"),
                 }
-            return {"duplicate": False, "reply": "I couldn't map that to a supported voice action yet, Boss."}
+            return {
+                "duplicate": False,
+                "recognized_transcript": text,
+                "interpreted_intent": route.intent,
+                "route": route.to_dict(),
+                "reply": "I couldn't map that to a supported voice action yet, Boss.",
+            }
 
         self.registry.validate(command)
         if command.name == "sleep_orbit":
@@ -556,7 +664,14 @@ class VoiceAssistant:
             self.resume()
         else:
             self.enqueue(VoiceEvent(kind="frontend_command", payload=command.dict()))
-        return {"duplicate": False, "command": command.dict(), "reply": self._reply(command)}
+        return {
+            "duplicate": False,
+            "recognized_transcript": text,
+            "interpreted_intent": route.intent,
+            "route": route.to_dict(),
+            "command": command.dict(),
+            "reply": self._reply(command),
+        }
 
     @staticmethod
     def _reply(command: VoiceCommand) -> str:

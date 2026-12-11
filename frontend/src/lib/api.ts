@@ -193,6 +193,7 @@ export const api = {
     request<any>("/api/agent/chat", { method: "POST", body: JSON.stringify({ message, conversation_id: conversationId, voice_input: voiceInput }) }),
   agentConfirm: (confirmationToken: string, approved: boolean) =>
     request<any>("/api/agent/confirm", { method: "POST", body: JSON.stringify({ confirmation_token: confirmationToken, approved }) }),
+  agentNewConversation: () => request<any>("/api/agent/new-conversation", { method: "POST" }),
   getAgentActions: () => request<any>("/api/agent/actions"),
   getProviders: () => request<any>("/api/settings/providers"),
   createBackup: () => request<any>("/api/settings/backup", { method: "POST" }),
@@ -206,6 +207,7 @@ export const api = {
   voicePause: () => request<any>("/api/voice/pause", { method: "POST" }),
   voiceResume: () => request<any>("/api/voice/resume", { method: "POST" }),
   voiceShutdown: () => request<any>("/api/voice/shutdown", { method: "POST" }),
+  voiceExit: () => request<any>("/api/voice/exit", { method: "POST" }),
   voiceCommand: (text: string) => request<any>("/api/voice/command", { method: "POST", body: JSON.stringify({ text }) }),
   voiceEvents: (after?: string) => request<any>(`/api/voice/events${after ? `?after=${encodeURIComponent(after)}` : ""}`)
 };

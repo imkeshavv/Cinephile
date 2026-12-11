@@ -114,8 +114,10 @@ class OrbitConversationStateAndMetadataTests(unittest.TestCase):
         self.c.voice.process_text("Add Primer")
         self.assertTrue(self.c.conv_state.is_waiting_for_answer(self.c.voice.active_conversation_id))
         ex = self.c.voice.process_text("Exit")
-        self.assertEqual(ex["reply"], "Current task cancelled, Boss. I'm ready.")
-        self.assertFalse(self.c.conv_state.is_waiting_for_answer(self.c.voice.active_conversation_id))
+        self.assertEqual(ex["reply"], "Voice assistant stopped. Goodbye, Boss.")
+        self.assertTrue(ex.get("exited"))
+        self.assertIsNone(self.c.voice.active_conversation_id)
+        self.assertFalse(self.c.conv_state.is_waiting_for_answer(None))
         self.assertEqual(self.c.library.list_library(search="Primer")["total"], 0)
         self.assertEqual(self.c.library.list_library(search="Inception")["total"], 1)
 

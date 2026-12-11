@@ -321,6 +321,18 @@ def voice_shutdown(request: Request):
     return _c(request).voice.status()
 
 
+@voice_router.post("/exit")
+async def voice_exit(request: Request):
+    c = _c(request)
+    c.conv_state.clear_all()
+    c.conv_context.clear_context(None)
+    c.conv_context.active_conversation_id = None
+    c.agent._clear_conversation_transient_state(None)
+    st = c.voice.exit_assistant()
+    await c.ws.close_all()
+    return st
+
+
 @voice_router.post("/transcribe")
 async def voice_transcribe(request: Request, file: UploadFile = File(...)):
     raw = await file.read()
@@ -478,16 +490,22 @@ def get_title_detail(request: Request, title_id: int):
 
 @library_router.patch("/titles/{title_id}")
 def update_title(request: Request, title_id: int, body: TitleUpdateRequest):
+    auth = getattr(request.state, "auth", None) or {}
+    sub = str(auth.get("sub", ""))
+    uid = int(sub) if sub.isdigit() else None
     try:
-        return _c(request).library.update_title(title_id, body.dict(exclude_unset=True))
+        return _c(request).library.update_title(title_id, body.dict(exclude_unset=True), user_id=uid)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @library_router.delete("/titles/{title_id}")
 def delete_title(request: Request, title_id: int):
+    auth = getattr(request.state, "auth", None) or {}
+    sub = str(auth.get("sub", ""))
+    uid = int(sub) if sub.isdigit() else None
     try:
-        return _c(request).library.delete_title(title_id)
+        return _c(request).library.delete_title(title_id, user_id=uid)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -757,9 +775,24 @@ def agent_status(request: Request):
 
 @agent_router.post("/chat")
 def agent_chat(request: Request, body: AgentChatRequest):
+    auth = getattr(request.state, "auth", None) or {}
+    sub = str(auth.get("sub", ""))
+    uid = int(sub) if sub.isdigit() else None
     return _c(request).agent.handle_message(
-        message=body.message, conversation_id=body.conversation_id, voice_input=body.voice_input
+        message=body.message, conversation_id=body.conversation_id, voice_input=body.voice_input, user_id=uid
     )
+
+
+@agent_router.post("/new-conversation")
+def agent_new_conversation(request: Request):
+    c = _c(request)
+    auth = getattr(request.state, "auth", None) or {}
+    sub = str(auth.get("sub", ""))
+    uid = int(sub) if sub.isdigit() else None
+    c.agent._clear_conversation_transient_state(None)
+    res = c.conv_commands.execute_command("start_fresh", user_id=uid)
+    c.voice.active_conversation_id = res.get("conversation_id")
+    return res
 
 
 @agent_router.post("/confirm")

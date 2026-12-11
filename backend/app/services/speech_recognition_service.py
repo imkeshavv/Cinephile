@@ -13,9 +13,11 @@ class SpeechRecognitionService:
     """CPU-optimized Faster-Whisper transcription with dynamic entertainment vocabulary."""
 
     BASE_VOCAB = [
-        "ORBIT", "watchlist", "pending", "rewatch", "watched", "movie", "web series",
-        "TV show", "anime", "season", "episode", "Primer", "Inception", "Interstellar",
-        "Stranger Things", "Game of Thrones", "A Knight of the Seven Kingdoms", "The Batman",
+        "ORBIT", "exit", "stop orbit", "cancel", "remove", "delete", "rewatch",
+        "watchlist", "pending", "watched", "movie", "web series",
+        "TV show", "anime", "season", "episode", "Captain Marvel", "Fast & Furious",
+        "Iron Man", "Breaking Bad", "Money Heist", "Marvel", "Primer", "Inception",
+        "Interstellar", "Stranger Things", "Game of Thrones", "A Knight of the Seven Kingdoms", "The Batman",
     ]
 
     def __init__(self, db: DatabaseManager | None = None):

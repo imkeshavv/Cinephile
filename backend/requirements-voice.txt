@@ -1,0 +1,7 @@
+# Optional local audio stack. These packages are deliberately separate from the
+# default backend requirements to keep normal installs small and predictable.
+sounddevice>=0.4.6,<1.0
+openwakeword>=0.6.0,<1.0
+faster-whisper>=1.0.0,<2.0
+piper-tts>=1.2.0,<2.0
+soundfile>=0.12,<1.0

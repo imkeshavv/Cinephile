@@ -13,9 +13,11 @@ from app.db.database import DatabaseManager, json_loads_safe
 from app.services.agent_permission_manager import AgentPermissionManager
 from app.services.analytics_service import AnalyticsService
 from app.services.backup_service import BackupService
+from app.services.command_router_service import CommandRouterService
 from app.services.franchise_recognition_service import FranchiseRecognitionService
 from app.services.history_manager import HistoryManager
 from app.services.import_orchestrator import ImportOrchestrator
+from app.services.intent_detection_service import IntentDetectionService
 from app.services.library_manager import LibraryManager
 from app.services.pdf_report_generator import PDFReportGenerator
 from app.services.recommendation_engine import RecommendationEngine
@@ -255,6 +257,7 @@ class CinephileAgent:
         self.voice = voice
         self.orbit_conv = orbit_conv
         self._pending_media_actions: dict[int | None, dict[str, Any]] = {}
+        self._pending_delete_tokens: dict[int | None, str] = {}
         self._last_discussed_title: dict[int | None, dict[str, Any]] = {}
 
     @staticmethod
@@ -612,7 +615,7 @@ class CinephileAgent:
         if name == "delete_title":
             q = str(args.get("query", "")).strip()
             mtype = args.get("media_type")
-            res = self.resolver.resolve_single_local(q, media_type=mtype)
+            res = self.resolver.resolve_single_local(q, media_type=mtype, user_id=user_id, library_only=True)
             if res["status"] != "resolved":
                 return {"status": res["status"], "candidates": res.get("candidates", [])[:5]}, req_conf, conf_tok
             tid = res["title"]["id"]
@@ -622,11 +625,12 @@ class CinephileAgent:
                 parameters={"title_id": tid, "title": tname, "media_type": res["title"]["media_type"]},
                 affected_records=[{"title_id": tid, "title": tname}],
                 status="pending_confirmation",
-                result_summary=f"Awaiting Boss confirmation to permanently delete '{tname}'.",
+                result_summary=f"Awaiting Boss confirmation to delete '{tname}' from your library.",
                 conversation_id=conversation_id,
                 requires_confirmation=True,
                 user_id=user_id,
             )
+            self._pending_delete_tokens[conversation_id] = logged["confirmation_token"]
             return {"pending_action": logged, "requires_confirmation": True, "confirmation_token": logged["confirmation_token"]}, True, logged["confirmation_token"]
 
         return {"error": f"Unknown tool: {name}"}, req_conf, conf_tok
@@ -728,8 +732,188 @@ class CinephileAgent:
             return None
         return None
 
+    def _clear_conversation_transient_state(self, conversation_id: int | None) -> None:
+        self._pending_media_actions.pop(conversation_id, None)
+        self._pending_media_actions.pop(None, None)
+        self._pending_delete_tokens.pop(conversation_id, None)
+        self._pending_delete_tokens.pop(None, None)
+        self._last_discussed_title.pop(conversation_id, None)
+        self._last_discussed_title.pop(None, None)
+
+    def _handle_delete_route(
+        self,
+        route: Any,
+        conversation_id: int | None,
+        user_id: int | None,
+    ) -> tuple[str, str, bool, str | None, dict[str, Any]]:
+        """Deterministic Priority-2 DELETE/REMOVE handler scoped strictly to the user's library."""
+        target_q = (route.entity_query or "").strip()
+        mtype = route.media_type
+        meta = route.metadata or {}
+
+        if meta.get("contextual_this"):
+            topic = self._last_discussed_title.get(conversation_id) or self._last_discussed_title.get(None)
+            if topic and topic.get("title"):
+                target_q = topic["title"]
+                mtype = mtype or topic.get("media_type")
+            else:
+                return (
+                    "delete_clarify_target",
+                    "Which movie or series do you want to delete from your library?",
+                    False,
+                    None,
+                    {"route": route.to_dict()},
+                )
+
+        if not target_q:
+            return (
+                "delete_clarify_target",
+                "Which movie or series do you want to delete from your library?",
+                False,
+                None,
+                {"route": route.to_dict()},
+            )
+
+        # Check for franchise/bulk deletion ONLY when "all" is specified or target is a standalone franchise name (not a specific movie like "Captain Marvel")
+        standalone_franchises = {"marvel", "mcu", "marvel cinematic universe", "dc", "dceu", "harry potter", "star wars", "james bond", "lord of the rings"}
+        is_franchise_word = target_q.lower() in standalone_franchises
+        if meta.get("bulk_all") or is_franchise_word:
+            matches = self.resolver.find_local_matches(target_q, media_type=mtype, user_id=user_id, library_only=True)
+            # Also check substring in user's library titles for franchise names like "Marvel"
+            with self.db.transaction() as conn:
+                uid = user_id or self.db.get_default_user_id(conn)
+                sql = (
+                    "SELECT t.* FROM titles t "
+                    "JOIN library_items li ON li.title_id = t.id "
+                    "WHERE li.user_id = ? AND LOWER(t.title) LIKE ?"
+                )
+                params: list[Any] = [uid, f"%{target_q.lower()}%"]
+                if mtype:
+                    sql += " AND t.media_type = ?"
+                    params.append(mtype)
+                sub_rows = self.db.fetchall(conn, sql, tuple(params))
+            seen_ids = {m["id"] for m in matches}
+            for sr in sub_rows:
+                if sr["id"] not in seen_ids:
+                    matches.append(dict(sr))
+                    seen_ids.add(sr["id"])
+
+            if not matches:
+                return (
+                    "delete_title_not_resolved",
+                    f"I couldn't find any '{target_q}' titles in your library. Nothing was deleted.",
+                    False,
+                    None,
+                    {"route": route.to_dict()},
+                )
+
+            if meta.get("bulk_all") or len(matches) == 1:
+                if len(matches) == 1 and not meta.get("bulk_all"):
+                    one = matches[0]
+                    logged = self.permissions.log_action(
+                        action_name="delete_title",
+                        parameters={"title_id": one["id"], "title": one["title"], "media_type": one["media_type"]},
+                        affected_records=[{"title_id": one["id"], "title": one["title"], "media_type": one["media_type"]}],
+                        status="pending_confirmation",
+                        result_summary=f"Awaiting confirmation to delete '{one['title']}' from your library.",
+                        conversation_id=conversation_id,
+                        requires_confirmation=True,
+                        user_id=user_id,
+                    )
+                    self._pending_delete_tokens[conversation_id] = logged["confirmation_token"]
+                    return (
+                        "delete_title",
+                        f"I found {one['title']} in your library. Do you want to delete it?",
+                        True,
+                        logged["confirmation_token"],
+                        {"pending_action": logged, "route": route.to_dict()},
+                    )
+
+                names = ", ".join(m["title"] for m in matches[:8])
+                extra = f" (and {len(matches) - 8} more)" if len(matches) > 8 else ""
+                logged = self.permissions.log_action(
+                    action_name="delete_titles_bulk",
+                    parameters={
+                        "title_ids": [m["id"] for m in matches],
+                        "titles": [m["title"] for m in matches],
+                        "scope": target_q,
+                    },
+                    affected_records=[{"title_id": m["id"], "title": m["title"]} for m in matches],
+                    status="pending_confirmation",
+                    result_summary=f"Awaiting confirmation to delete {len(matches)} '{target_q}' titles from your library.",
+                    conversation_id=conversation_id,
+                    requires_confirmation=True,
+                    user_id=user_id,
+                )
+                self._pending_delete_tokens[conversation_id] = logged["confirmation_token"]
+                return (
+                    "delete_titles_bulk",
+                    f"I found {len(matches)} '{target_q}' titles in your library: {names}{extra}. Do you want to delete them?",
+                    True,
+                    logged["confirmation_token"],
+                    {"pending_action": logged, "route": route.to_dict()},
+                )
+
+            # Ambiguous franchise without "all" (e.g. "Remove Marvel")
+            names = ", ".join(m["title"] for m in matches[:6])
+            return (
+                "delete_clarify_franchise",
+                f"I found multiple {target_q} entries in your library: {names}. Which one do you want to delete, or say 'remove all {target_q} movies'?",
+                False,
+                None,
+                {"candidates": matches[:6], "route": route.to_dict()},
+            )
+
+        # Standard single-title deletion scoped to user's library
+        res = self.resolver.resolve_single_local(target_q, media_type=mtype, user_id=user_id, library_only=True)
+        if res["status"] == "resolved":
+            one = res["title"]
+            tid = one["id"]
+            tname = one["title"]
+            resolved_mtype = one["media_type"]
+            logged = self.permissions.log_action(
+                action_name="delete_title",
+                parameters={"title_id": tid, "title": tname, "media_type": resolved_mtype},
+                affected_records=[{"title_id": tid, "title": tname, "media_type": resolved_mtype}],
+                status="pending_confirmation",
+                result_summary=f"Awaiting confirmation to delete '{tname}' from your library.",
+                conversation_id=conversation_id,
+                requires_confirmation=True,
+                user_id=user_id,
+            )
+            self._pending_delete_tokens[conversation_id] = logged["confirmation_token"]
+            return (
+                "delete_title",
+                f"I found {tname} in your library. Do you want to delete it?",
+                True,
+                logged["confirmation_token"],
+                {"pending_action": logged, "route": route.to_dict()},
+            )
+
+        candidates = res.get("candidates", [])
+        if res["status"] == "ambiguous" and candidates:
+            names = ", ".join(
+                f"{c['title']} ({c['media_type']}, {c.get('release_year') or 'year unknown'})"
+                for c in candidates[:5]
+            )
+            return (
+                "delete_title_not_resolved",
+                f"I found multiple matches for '{target_q}' in your library: {names}. Which one do you want to delete?",
+                False,
+                None,
+                {"candidates": candidates[:5], "route": route.to_dict()},
+            )
+
+        return (
+            "delete_title_not_resolved",
+            f"I couldn't find '{target_q}' in your library. Nothing was deleted.",
+            False,
+            None,
+            {"route": route.to_dict()},
+        )
+
     def handle_message(self, message: str, conversation_id: int | None = None, voice_input: bool = False, user_id: int | None = None) -> dict[str, Any]:
-        """Parse intent, execute real Cinephile OS service tools, enforce confirmation gates, and log actions."""
+        """Parse intent via deterministic priority router, execute real Cinephile OS tools, enforce confirmation gates, and log actions."""
         text = message.strip()
         low = text.lower()
         action_taken = None
@@ -741,26 +925,179 @@ class CinephileAgent:
         awaiting_media_choice = False
         cancelled_media_action = False
 
+        has_pending_any = bool(
+            self._pending_media_actions.get(conversation_id)
+            or self._pending_media_actions.get(None)
+            or self._pending_delete_tokens.get(conversation_id)
+            or self._pending_delete_tokens.get(None)
+            or (self.orbit_conv is not None and self.orbit_conv.has_pending(conversation_id))
+        )
+        route = CommandRouterService.route(text, has_pending=has_pending_any)
+
+        # Priority 1: EXIT / STOP_LISTENING / CANCEL / FORGET / NEW_CONVERSATION (always before title matching or LLM!)
+        if route.intent == "EXIT":
+            self._clear_conversation_transient_state(conversation_id)
+            if self.orbit_conv is not None:
+                oc_res = self.orbit_conv.cmd_svc.execute_command("exit", conversation_id=conversation_id, user_id=user_id)
+                return {
+                    "conversation_id": None,
+                    "reply": oc_res["reply"],
+                    "voice_speech_text": oc_res["reply"],
+                    "action_taken": "voice_exit",
+                    "requires_confirmation": False,
+                    "confirmation_token": None,
+                    "data": {**oc_res["data"], "route": route.to_dict()},
+                }
+            return {
+                "conversation_id": None,
+                "reply": "Voice assistant stopped. Goodbye, Boss.",
+                "voice_speech_text": "Voice assistant stopped. Goodbye, Boss.",
+                "action_taken": "voice_exit",
+                "requires_confirmation": False,
+                "confirmation_token": None,
+                "data": {"state": "INACTIVE", "exit_assistant": True, "route": route.to_dict()},
+            }
+
+        if route.intent == "STOP_LISTENING":
+            return {
+                "conversation_id": conversation_id,
+                "reply": "Microphone paused, Boss.",
+                "voice_speech_text": "Microphone paused, Boss.",
+                "action_taken": "stop_listening",
+                "requires_confirmation": False,
+                "confirmation_token": None,
+                "data": {"stop_listening": True, "route": route.to_dict()},
+            }
+
+        if route.intent == "CANCEL":
+            pending_tok = self._pending_delete_tokens.pop(conversation_id, None) or self._pending_delete_tokens.pop(None, None)
+            if pending_tok:
+                try:
+                    self.confirm_action(pending_tok, False)
+                except Exception:
+                    pass
+            pm = self._pending_media_actions.get(conversation_id) or self._pending_media_actions.get(None)
+            if pm:
+                self._clear_pending_media(pm)
+            if self.orbit_conv is not None:
+                self.orbit_conv.state_svc.clear_pending(conversation_id)
+            reply = "Task aborted, Boss." if "abort" in low else "Cancelled, Boss. Your library was not changed."
+            conv_id = self._save_conversation_turn(conversation_id, text, reply, user_id=user_id)
+            return {
+                "conversation_id": conv_id,
+                "reply": reply,
+                "voice_speech_text": reply,
+                "action_taken": "conversation_abort",
+                "requires_confirmation": False,
+                "confirmation_token": None,
+                "data": {"route": route.to_dict()},
+            }
+
+        if route.intent in ("FORGET_CONVERSATION", "NEW_CONVERSATION"):
+            self._clear_conversation_transient_state(conversation_id)
+            if self.orbit_conv is not None:
+                cmd_key = "forget_conversation" if route.intent == "FORGET_CONVERSATION" else "start_fresh"
+                oc_res = self.orbit_conv.cmd_svc.execute_command(cmd_key, conversation_id=conversation_id, user_id=user_id)
+                new_conv_id = oc_res.get("conversation_id")
+                snap = self.orbit_conv.state_svc.status_snapshot(new_conv_id)
+                return {
+                    "conversation_id": new_conv_id,
+                    "reply": oc_res["reply"],
+                    "voice_speech_text": oc_res["reply"],
+                    "action_taken": oc_res["action_taken"],
+                    "requires_confirmation": False,
+                    "confirmation_token": None,
+                    "data": {**oc_res["data"], "route": route.to_dict()},
+                    **snap,
+                }
+
+        # Pending voice/chat Yes/No confirmation for DELETE
+        pending_del_tok = self._pending_delete_tokens.get(conversation_id) or (
+            self._pending_delete_tokens.get(None) if conversation_id is not None else None
+        )
+        if pending_del_tok:
+            yn = IntentDetectionService.classify_yes_no(text)
+            if yn == "yes":
+                self._pending_delete_tokens.pop(conversation_id, None)
+                self._pending_delete_tokens.pop(None, None)
+                conf = self.confirm_action(pending_del_tok, True)
+                res_obj = conf.get("result") or {}
+                if res_obj.get("deleted") and res_obj.get("verified"):
+                    reply = f"Deleted {res_obj.get('title', 'the entry')} from your library."
+                    action_taken = "delete_title_confirmed"
+                elif res_obj.get("deleted_count") is not None:
+                    reply = f"Deleted {res_obj['deleted_count']} entries from your library."
+                    action_taken = "delete_titles_bulk_confirmed"
+                else:
+                    reply = "Deletion could not be verified, Boss."
+                    action_taken = "delete_title_failed"
+                conv_id = self._save_conversation_turn(conversation_id, text, reply, user_id=user_id)
+                return {
+                    "conversation_id": conv_id,
+                    "reply": reply,
+                    "voice_speech_text": reply,
+                    "action_taken": action_taken,
+                    "requires_confirmation": False,
+                    "confirmation_token": None,
+                    "data": conf,
+                }
+            if yn == "no":
+                self._pending_delete_tokens.pop(conversation_id, None)
+                self._pending_delete_tokens.pop(None, None)
+                conf = self.confirm_action(pending_del_tok, False)
+                reply = "Deletion cancelled, Boss. Nothing was removed from your library."
+                conv_id = self._save_conversation_turn(conversation_id, text, reply, user_id=user_id)
+                return {
+                    "conversation_id": conv_id,
+                    "reply": reply,
+                    "voice_speech_text": reply,
+                    "action_taken": "delete_title_cancelled",
+                    "requires_confirmation": False,
+                    "confirmation_token": None,
+                    "data": conf,
+                }
+
+        # Resolve pending media-type disambiguation BEFORE routing (unless Priority 1 EXIT/CANCEL)
         pending_media = self._pending_media_actions.get(conversation_id)
         if pending_media is None and conversation_id is not None:
             pending_media = self._pending_media_actions.get(None)
-        if pending_media:
-            if low in {"cancel", "never mind", "nevermind", "stop"}:
+        if pending_media and route.intent not in ("EXIT", "STOP_LISTENING", "CANCEL", "FORGET_CONVERSATION", "NEW_CONVERSATION"):
+            chosen_type = self._media_type_from_text(text)
+            if chosen_type:
                 self._clear_pending_media(pending_media)
-                cancelled_media_action = True
+                label = {"movie": "movie", "series": "series", "anime": "anime"}[chosen_type]
+                text = f"{pending_media['action']} {label} {pending_media['title']}"
+                if pending_media["action"] == "add" and pending_media.get("in_watchlist"):
+                    text += " to my watchlist"
+                low = text.lower()
+                pending_media = None
+                route = CommandRouterService.route(text, has_pending=False)
             else:
-                chosen_type = self._media_type_from_text(text)
-                if chosen_type:
-                    self._clear_pending_media(pending_media)
-                    label = {"movie": "movie", "series": "series", "anime": "anime"}[chosen_type]
-                    text = f"{pending_media['action']} {label} {pending_media['title']}"
-                    if pending_media["action"] == "add" and pending_media.get("in_watchlist"):
-                        text += " to my watchlist"
-                    low = text.lower()
-                else:
-                    awaiting_media_choice = True
+                awaiting_media_choice = True
 
-        # 0a. ORBIT multi-turn conversation & TMDB-first identification / watchlist / season selection / Exit-Abort-Reset
+        # Priority 2: DELETE / REMOVE (MUST execute before orbit_conv franchise-add or LLM!)
+        if route.intent == "DELETE":
+            action_taken, reply, requires_confirmation, confirmation_token, data = self._handle_delete_route(
+                route, conversation_id=conversation_id, user_id=user_id
+            )
+            conv_id = self._save_conversation_turn(conversation_id, text, reply, user_id=user_id)
+            if confirmation_token:
+                self._pending_delete_tokens[conv_id] = confirmation_token
+            elif action_taken == "delete_title_not_resolved" and data.get("candidates"):
+                m_store = {"action": "delete", "title": route.entity_query or "", "in_watchlist": False}
+                self._pending_media_actions[conv_id] = m_store
+                self._pending_media_actions[conversation_id] = m_store
+            return {
+                "conversation_id": conv_id,
+                "reply": reply,
+                "voice_speech_text": reply,
+                "action_taken": action_taken,
+                "requires_confirmation": requires_confirmation,
+                "confirmation_token": confirmation_token,
+                "data": data,
+            }
+
+        # 0a. ORBIT multi-turn conversation & TMDB-first identification / watchlist / season selection
         if self.orbit_conv is not None and not pending_media:
             stripped_polite = re.sub(r"^(?:yo\s+orbit|hey\s+orbit|orbit|please|can\s+you|could\s+you)[,:\s]+", "", low, flags=re.I).strip()
             ctrl_cmd = self.orbit_conv.intent_svc.classify_control_command(text)
@@ -770,9 +1107,9 @@ class CinephileAgent:
             should_route_orbit = (
                 ctrl_cmd is not None
                 or self.orbit_conv.has_pending(conversation_id)
-                or (FranchiseRecognitionService.detect_franchise(text) is not None)
+                or (route.intent != "DELETE" and FranchiseRecognitionService.detect_franchise(text) is not None)
                 or bool(re.search(r"\b(?:to\s+pending|as\s+watched|to\s+watched|to\s+rewatch|which\s+one)\b", low))
-                or (can_search_online and bool(re.match(r"^(?:add|import|i\s+want\s+to\s+add)\s+", stripped_polite)))
+                or (can_search_online and route.intent == "ADD")
             )
             if should_route_orbit:
                 oc_res = self.orbit_conv.handle_add_or_followup(text, conversation_id=conversation_id, user_id=user_id)
@@ -793,8 +1130,8 @@ class CinephileAgent:
                         **snap,
                     }
 
-        # 0. Try natural LLM tool-calling turn (Ollama CPU / configured LLM) when no pending media disambiguation is active
-        if not pending_media:
+        # 0. Try natural LLM turn ONLY for SEARCH / CONVERSATION (never for EXIT/DELETE/ADD/REWATCH/MARK_WATCHED)
+        if not pending_media and route.intent in ("SEARCH", "CONVERSATION"):
             llm_res = self._try_llm_turn(text, conversation_id, user_id)
             if llm_res is not None:
                 conv_id = self._save_conversation_turn(conversation_id, text, llm_res["reply"], user_id=user_id)
@@ -1302,10 +1639,23 @@ class CinephileAgent:
 
         action_name = pending["action_name"]
         params = pending["parameters"]
+        uid = pending.get("user_id")
         if action_name == "delete_title":
-            res = self.library.delete_title(int(params["title_id"]))
+            res = self.library.delete_title(int(params["title_id"]), user_id=uid)
             updated = self.permissions.resolve_pending_action(
                 confirmation_token, "confirmed", f"Deleted title '{res['title']}' after confirmation."
+            )
+            return {"status": "confirmed", "result": res, "action": updated}
+
+        if action_name == "delete_titles_bulk":
+            deleted_items = []
+            for tid in params.get("title_ids") or []:
+                deleted_items.append(self.library.delete_title(int(tid), user_id=uid))
+            res = {"deleted_count": len(deleted_items), "items": deleted_items, "verified": True}
+            updated = self.permissions.resolve_pending_action(
+                confirmation_token,
+                "confirmed",
+                f"Deleted {len(deleted_items)} titles after confirmation.",
             )
             return {"status": "confirmed", "result": res, "action": updated}
 

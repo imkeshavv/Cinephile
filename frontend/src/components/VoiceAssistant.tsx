@@ -1,7 +1,7 @@
 "use client";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Mic, MicOff, Moon, Send, Sun, Volume2, VolumeX } from "lucide-react";
+import { Mic, MicOff, Moon, RotateCcw, Send, Sun, Volume2, VolumeX } from "lucide-react";
 import { api, getStoredSession } from "@/lib/api";
 
 type Status = {
@@ -58,6 +58,76 @@ export function VoiceAssistant() {
   const isSpeakingRef = useRef(false);
   const activeRequestIdRef = useRef(0);
   const lastSubmittedRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
+
+  const handleExitAssistant = useCallback(() => {
+    activeRequestIdRef.current += 1;
+    activeConversationRef.current = false;
+    finalBufferRef.current = "";
+    sleepingRef.current = false;
+    wakeEnabledRef.current = false;
+    setWakeEnabled(false);
+    setBusy(false);
+    setMicActive(false);
+    setWakeListening(false);
+    setSpeaking(false);
+    isSpeakingRef.current = false;
+    setTranscript("");
+    setCandidates([]);
+    setConfirmation(null);
+    setReply("Voice assistant stopped. Goodbye, Boss.");
+    if (wakeRestartTimerRef.current) {
+      window.clearTimeout(wakeRestartTimerRef.current);
+      wakeRestartTimerRef.current = null;
+    }
+    if (silenceCommitTimerRef.current) {
+      window.clearTimeout(silenceCommitTimerRef.current);
+      silenceCommitTimerRef.current = null;
+    }
+    try {
+      recRef.current?.abort?.();
+    } catch {
+      /* ignore */
+    }
+    try {
+      wakeRecRef.current?.abort?.();
+    } catch {
+      /* ignore */
+    }
+    recRef.current = null;
+    wakeRecRef.current = null;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      wsRef.current?.close();
+    } catch {
+      /* ignore */
+    }
+    wsRef.current = null;
+    setStatus((prev) =>
+      prev
+        ? { ...prev, state: "PAUSED", hardware_listening: false, waiting_for_answer: false, expected_answer_type: null }
+        : prev
+    );
+  }, []);
+
+  const handleNewConversation = useCallback(async () => {
+    activeConversationRef.current = false;
+    finalBufferRef.current = "";
+    setTranscript("");
+    setCandidates([]);
+    setConfirmation(null);
+    try {
+      const res = await api.agentNewConversation();
+      setReply(res.reply || "Started a fresh conversation, Boss.");
+    } catch {
+      setReply("Started a fresh conversation, Boss.");
+    }
+  }, []);
 
   const speakText = useCallback(
     (msg: string, onDone?: () => void) => {
@@ -220,6 +290,7 @@ export function VoiceAssistant() {
         for (const event of result.events || []) {
           lastEvent.current = event.id;
           if (event.kind === "frontend_command") execute(event.payload);
+          if (event.kind === "assistant_exit") handleExitAssistant();
           if (event.kind === "transcription") setTranscript(event.payload.text || "");
           if (event.kind === "assistant_response") {
             setReply(event.payload.text || "");
@@ -592,8 +663,13 @@ export function VoiceAssistant() {
         return;
       }
       console.debug(`[ORBIT:DIAG] Request #${reqId} completed in ${Math.round(performance.now() - startedAt)}ms`);
-      setReply(result.reply);
       const actionTaken = result.agent?.action_taken || "";
+      if (result.exited || actionTaken === "voice_exit") {
+        handleExitAssistant();
+        setText("");
+        return;
+      }
+      setReply(result.reply);
       const cands = result.agent?.data?.candidates;
       setCandidates(Array.isArray(cands) && (actionTaken === "clarify_content_type" || actionTaken === "clarify_candidate") ? cands : []);
       setConfirmation(result.requires_confirmation ? result.confirmation_token || null : null);
@@ -881,6 +957,15 @@ export function VoiceAssistant() {
             title="Speak to ORBIT"
           >
             {micActive ? <Mic className="h-3.5 w-3.5 text-cyan-300" /> : <MicOff className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleNewConversation()}
+            title="Start a new conversation without deleting library data"
+            className="flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium border border-cyan-500/20 bg-slate-900 text-cyan-200 hover:bg-cyan-500/15"
+          >
+            <RotateCcw className="h-3 w-3" />
+            New Chat
           </button>
           <button
             type="button"

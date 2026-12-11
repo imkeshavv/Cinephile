@@ -1,6 +1,6 @@
 "use client";
 import React from "react";
-import { Check, Clock, Edit3, Film, Heart, ListPlus, Activity, Star } from "lucide-react";
+import { Check, Clock, Edit3, Film, Heart, ListPlus, Activity, Star, Trash2 } from "lucide-react";
 import { ActionButton } from "./ActionButton";
 import { DetailsPanel } from "./DetailsPanel";
 import { GenreTag } from "./GenreTag";
@@ -13,6 +13,7 @@ interface MovieDetailHeaderProps {
   onOpenLists: () => void;
   onOpenActivity: () => void;
   onOpenEdit: () => void;
+  onDelete: () => void;
   onTrackPartial: () => void;
 }
 
@@ -23,6 +24,7 @@ export function MovieDetailHeader({
   onOpenLists,
   onOpenActivity,
   onOpenEdit,
+  onDelete,
   onTrackPartial
 }: MovieDetailHeaderProps) {
   return (
@@ -103,6 +105,9 @@ export function MovieDetailHeader({
           </ActionButton>
           <ActionButton variant="neutral" onClick={onOpenEdit}>
             <Edit3 className="w-3.5 h-3.5" /> Edit
+          </ActionButton>
+          <ActionButton variant="danger" onClick={onDelete}>
+            <Trash2 className="w-3.5 h-3.5" /> Delete
           </ActionButton>
         </div>
 

@@ -1,6 +1,6 @@
 "use client";
 import React, { useEffect, useState } from "react";
-import { Bot, Check, Mic, MicOff, Send, ShieldAlert, Volume2, X } from "lucide-react";
+import { Bot, Check, Mic, MicOff, RotateCcw, Send, ShieldAlert, Volume2, X } from "lucide-react";
 import { api } from "@/lib/api";
 import { ActionButton } from "./ActionButton";
 
@@ -105,16 +105,35 @@ export function AIChatPanel() {
             {status?.status === "ready" ? "Ready" : "Connecting..."}
           </span>
         </div>
-        <button
-          onClick={() => setSpeakReplies((v) => !v)}
-          className={`text-[11px] flex items-center gap-1 px-2 py-0.5 rounded border ${
-            speakReplies
-              ? "border-[#7c3aed] text-[#c4b5fd] bg-[#7c3aed]/20"
-              : "border-[#32373d] text-[#9ca3af]"
-          }`}
-        >
-          <Volume2 className="w-3 h-3" /> Voice TTS {speakReplies ? "On" : "Off"}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                const res = await api.agentNewConversation();
+                setConvId(res.conversation_id ?? null);
+                setMessages([]);
+              } catch {
+                setConvId(null);
+                setMessages([]);
+              }
+            }}
+            className="text-[11px] flex items-center gap-1 px-2 py-0.5 rounded border border-[#32373d] text-[#9ca3af] hover:text-white hover:border-[#7c3aed]"
+            title="Start a clean conversation without deleting any library data"
+          >
+            <RotateCcw className="w-3 h-3" /> New Conversation
+          </button>
+          <button
+            onClick={() => setSpeakReplies((v) => !v)}
+            className={`text-[11px] flex items-center gap-1 px-2 py-0.5 rounded border ${
+              speakReplies
+                ? "border-[#7c3aed] text-[#c4b5fd] bg-[#7c3aed]/20"
+                : "border-[#32373d] text-[#9ca3af]"
+            }`}
+          >
+            <Volume2 className="w-3 h-3" /> Voice TTS {speakReplies ? "On" : "Off"}
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
