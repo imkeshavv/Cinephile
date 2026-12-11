@@ -1,8 +1,18 @@
 "use client";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Mic, MicOff, Moon, RotateCcw, Send, Sun, Volume2, VolumeX } from "lucide-react";
+import { Mic, MicOff, Moon, Send, Sun, Volume2, VolumeX } from "lucide-react";
 import { api, getStoredSession } from "@/lib/api";
+
+export type OrbitUiState =
+  | "IDLE_READY"
+  | "WAKE_DETECTED"
+  | "LISTENING"
+  | "PROCESSING"
+  | "SPEAKING"
+  | "EXECUTING_COMMAND"
+  | "EXIT_RESET"
+  | "ERROR";
 
 type Status = {
   name?: string;
@@ -22,11 +32,38 @@ type Status = {
   error?: string | null;
 };
 
+const EXIT_COMMAND_RE =
+  /^(?:(?:yo|hey|hi|hello)\s+orbit[,:\s]+)?(?:exit|quit|leave|stop\s+orbit|stop\s+everything|cancel\s+everything|close\s+(?:voice\s+)?assistant|close\s+orbit|end\s+conversation|end\s+session|turn\s+off\s+orbit|shut\s+down\s+orbit|stop)[.!?]*$/i;
+
+const WAKE_PHRASE_RE = /\b(?:(?:hey|yo|hi|ok|okay)\s+)?(?:orbit|or\s*bit|orvit|arbrit|morbid)\b/i;
+
+const FOLLOWUP_ACTIONS = new Set([
+  "ask_movie_watched",
+  "confirm_commit_movie",
+  "ask_series_entire_watched",
+  "ask_which_seasons_watched",
+  "confirm_commit_series",
+  "confirm_title_spelling",
+  "clarify_content_type",
+  "clarify_candidate",
+  "confirm_rewatch",
+  "delete_title",
+  "delete_titles_bulk",
+  "delete_clarify_franchise",
+]);
+
 export function VoiceAssistant() {
   const router = useRouter();
+  const [uiState, setUiState] = useState<OrbitUiState>("IDLE_READY");
+  const uiStateRef = useRef<OrbitUiState>("IDLE_READY");
+  const setOrbitState = useCallback((next: OrbitUiState) => {
+    uiStateRef.current = next;
+    setUiState(next);
+  }, []);
+
   const [status, setStatus] = useState<Status | null>(null);
   const [text, setText] = useState("");
-  const [reply, setReply] = useState("Yo Boss! ORBIT is online. All systems ready.");
+  const [reply, setReply] = useState("ORBIT READY. Say 'Hey Orbit' or type a command.");
   const [transcript, setTranscript] = useState("");
   const [busy, setBusy] = useState(false);
   const [speakOut, setSpeakOut] = useState(true);
@@ -36,6 +73,9 @@ export function VoiceAssistant() {
   const [tabPaused, setTabPaused] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [sttLang, setSttLang] = useState<"en-IN" | "en-US" | "hi-IN">("en-IN");
+  const [candidates, setCandidates] = useState<any[]>([]);
+  const [confirmation, setConfirmation] = useState<string | null>(null);
+
   const sttLangRef = useRef<"en-IN" | "en-US" | "hi-IN">("en-IN");
   const silenceCommitTimerRef = useRef<number | null>(null);
   const finalBufferRef = useRef("");
@@ -43,8 +83,6 @@ export function VoiceAssistant() {
   const noSpeechCountRef = useRef(0);
   const lastSpokenReplyRef = useRef("");
   const lastSpokenAtRef = useRef(0);
-  const [candidates, setCandidates] = useState<any[]>([]);
-  const [confirmation, setConfirmation] = useState<string | null>(null);
   const lastEvent = useRef<string | undefined>();
   const wsRef = useRef<WebSocket | null>(null);
   const recRef = useRef<any>(null);
@@ -53,33 +91,29 @@ export function VoiceAssistant() {
   const lastInputWasVoiceRef = useRef(false);
   const sleepingRef = useRef(false);
   const wakeEnabledRef = useRef(true);
-  const busyRef = useRef(false);
+  const hardwareListeningRef = useRef(false);
   const tabHiddenRef = useRef(false);
   const isSpeakingRef = useRef(false);
   const activeRequestIdRef = useRef(0);
+  const sessionEpochRef = useRef(0);
   const lastSubmittedRef = useRef<{ text: string; ts: number }>({ text: "", ts: 0 });
 
-  const handleExitAssistant = useCallback(() => {
-    activeRequestIdRef.current += 1;
-    activeConversationRef.current = false;
-    finalBufferRef.current = "";
-    sleepingRef.current = false;
-    wakeEnabledRef.current = false;
-    setWakeEnabled(false);
-    setBusy(false);
-    setMicActive(false);
-    setWakeListening(false);
-    setSpeaking(false);
-    isSpeakingRef.current = false;
-    setTranscript("");
-    setCandidates([]);
-    setConfirmation(null);
-    setReply("Voice assistant stopped. Goodbye, Boss.");
-    if (wakeRestartTimerRef.current) {
+  const stopWakeListener = useCallback(() => {
+    if (wakeRestartTimerRef.current !== null) {
       window.clearTimeout(wakeRestartTimerRef.current);
       wakeRestartTimerRef.current = null;
     }
-    if (silenceCommitTimerRef.current) {
+    try {
+      wakeRecRef.current?.abort?.();
+    } catch {
+      /* ignore */
+    }
+    wakeRecRef.current = null;
+    setWakeListening(false);
+  }, []);
+
+  const stopBrowserMic = useCallback(() => {
+    if (silenceCommitTimerRef.current !== null) {
       window.clearTimeout(silenceCommitTimerRef.current);
       silenceCommitTimerRef.current = null;
     }
@@ -88,78 +122,30 @@ export function VoiceAssistant() {
     } catch {
       /* ignore */
     }
-    try {
-      wakeRecRef.current?.abort?.();
-    } catch {
-      /* ignore */
-    }
     recRef.current = null;
-    wakeRecRef.current = null;
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {
-        /* ignore */
-      }
-    }
-    try {
-      wsRef.current?.close();
-    } catch {
-      /* ignore */
-    }
-    wsRef.current = null;
-    setStatus((prev) =>
-      prev
-        ? { ...prev, state: "PAUSED", hardware_listening: false, waiting_for_answer: false, expected_answer_type: null }
-        : prev
-    );
-  }, []);
-
-  const handleNewConversation = useCallback(async () => {
-    activeConversationRef.current = false;
-    finalBufferRef.current = "";
-    setTranscript("");
-    setCandidates([]);
-    setConfirmation(null);
-    try {
-      const res = await api.agentNewConversation();
-      setReply(res.reply || "Started a fresh conversation, Boss.");
-    } catch {
-      setReply("Started a fresh conversation, Boss.");
-    }
+    setMicActive(false);
+    console.info("[ORBIT:WAKE] MICROPHONE_STOPPED");
   }, []);
 
   const speakText = useCallback(
-    (msg: string, onDone?: () => void) => {
-      if (!speakOut || !msg || typeof window === "undefined") {
+    (msg: string, epochAtStart: number, onDone?: () => void) => {
+      if (!speakOut || !msg || typeof window === "undefined" || epochAtStart !== sessionEpochRef.current) {
         onDone?.();
         return;
       }
       if ("speechSynthesis" in window) {
-        // Hard self-listening guard: abort active mic & wake listener while ORBIT speaks
-        try {
-          recRef.current?.abort?.();
-        } catch {
-          /* ignore */
-        }
-        try {
-          wakeRecRef.current?.abort?.();
-        } catch {
-          /* ignore */
-        }
-        recRef.current = null;
-        wakeRecRef.current = null;
-        setMicActive(false);
-        setWakeListening(false);
+        stopBrowserMic();
+        stopWakeListener();
         isSpeakingRef.current = true;
-        console.debug("[ORBIT:DIAG] TTS playback started");
+        setSpeaking(true);
+        setOrbitState("SPEAKING");
+        console.info("[ORBIT:WAKE] TTS_STARTED");
 
         window.speechSynthesis.cancel();
         lastSpokenReplyRef.current = msg.toLowerCase();
         lastSpokenAtRef.current = Date.now();
         const utter = new SpeechSynthesisUtterance(msg);
         utter.rate = 1.02;
-        setSpeaking(true);
         let finished = false;
         const finish = () => {
           if (finished) return;
@@ -167,7 +153,10 @@ export function VoiceAssistant() {
           isSpeakingRef.current = false;
           lastSpokenAtRef.current = Date.now();
           setSpeaking(false);
-          console.debug("[ORBIT:DIAG] TTS playback completed");
+          if (epochAtStart === sessionEpochRef.current && uiStateRef.current === "SPEAKING") {
+            setOrbitState("IDLE_READY");
+          }
+          console.info("[ORBIT:WAKE] TTS_COMPLETED");
           onDone?.();
         };
         const safetyMs = Math.min(18000, Math.max(2500, msg.length * 85));
@@ -192,7 +181,7 @@ export function VoiceAssistant() {
         onDone?.();
       }
     },
-    [speakOut]
+    [setOrbitState, speakOut, stopBrowserMic, stopWakeListener]
   );
 
   const execute = useCallback(
@@ -240,37 +229,112 @@ export function VoiceAssistant() {
     [router]
   );
 
+  const startWakeListenerRef = useRef<() => void>(() => {});
+
+  const handleExitAssistant = useCallback(
+    async (notifyBackend = true) => {
+      setOrbitState("EXIT_RESET");
+      sessionEpochRef.current += 1;
+      activeRequestIdRef.current += 1;
+      activeConversationRef.current = false;
+      finalBufferRef.current = "";
+      noSpeechCountRef.current = 0;
+      sleepingRef.current = false;
+      isSpeakingRef.current = false;
+
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          /* ignore */
+        }
+      }
+      stopBrowserMic();
+      stopWakeListener();
+
+      setBusy(false);
+      setSpeaking(false);
+      setTranscript("");
+      setCandidates([]);
+      setConfirmation(null);
+      setText("");
+      setReply("ORBIT READY. Say 'Hey Orbit' or type a command.");
+
+      if (notifyBackend) {
+        try {
+          await api.voiceExit();
+        } catch {
+          /* ignore */
+        }
+      }
+
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              state: "IDLE_READY",
+              sleeping: false,
+              waiting_for_answer: false,
+              expected_answer_type: null,
+            }
+          : prev
+      );
+      setOrbitState("IDLE_READY");
+
+      // Exit must NOT permanently disable wake-word detection
+      if (wakeEnabledRef.current && !hardwareListeningRef.current && !tabHiddenRef.current) {
+        window.setTimeout(() => {
+          console.info("[ORBIT:WAKE] WAKE_LISTENER_RESTARTED");
+          startWakeListenerRef.current();
+        }, 300);
+      }
+    },
+    [setOrbitState, stopBrowserMic, stopWakeListener]
+  );
+
   useEffect(() => {
     let active = true;
     const session = getStoredSession();
     const initialize = async () => {
       try {
         const st = await api.voiceActivate();
-        if (active) setStatus(st);
+        if (active) {
+          setStatus(st);
+          hardwareListeningRef.current = Boolean(st?.hardware_listening);
+          if (st?.hardware_listening) {
+            console.info("[ORBIT:WAKE] WAKE_ENGINE_READY (backend hardware listener active)");
+          }
+        }
       } catch {
         if (active) {
+          hardwareListeningRef.current = false;
           setStatus({
             name: "ORBIT",
-            state: "ERROR",
-            wake_phrase: "Yo ORBIT",
+            state: "IDLE_READY",
+            wake_phrase: "Hey Orbit",
             engine_ready: false,
-            missing_components: ["FastAPI backend"],
-            error: "ORBIT backend unavailable.",
+            missing_components: [],
+            error: null,
           });
         }
+      }
+      if (active && wakeEnabledRef.current && !hardwareListeningRef.current && !tabHiddenRef.current) {
+        window.setTimeout(() => startWakeListenerRef.current(), 350);
       }
     };
     void initialize();
 
-    // Real-time WebSocket connection for ORBIT wake/sleep/close lifecycle
+    let ws: WebSocket | null = null;
     try {
-      const ws = new WebSocket(api.wsUrl(session?.token));
+      ws = new WebSocket(api.wsUrl(session?.token));
       wsRef.current = ws;
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === "orbit_status" && active) {
             setStatus(msg.payload);
+            hardwareListeningRef.current = Boolean(msg.payload?.hardware_listening);
+            sleepingRef.current = Boolean(msg.payload?.sleeping);
           }
         } catch {
           /* ignore */
@@ -281,30 +345,22 @@ export function VoiceAssistant() {
     }
 
     const timer = window.setInterval(async () => {
-      if (!active || !getStoredSession()) {
-        window.clearInterval(timer);
-        return;
-      }
       try {
-        const result = await api.voiceEvents(lastEvent.current);
-        for (const event of result.events || []) {
+        const res = await api.voiceEvents(lastEvent.current);
+        for (const event of res.events || []) {
           lastEvent.current = event.id;
           if (event.kind === "frontend_command") execute(event.payload);
-          if (event.kind === "assistant_exit") handleExitAssistant();
+          if (event.kind === "assistant_exit") void handleExitAssistant(false);
           if (event.kind === "transcription") setTranscript(event.payload.text || "");
           if (event.kind === "assistant_response") {
             setReply(event.payload.text || "");
             if (event.payload.requires_confirmation) setConfirmation(event.payload.confirmation_token || null);
           }
         }
-        if (active) setStatus(await api.voiceStatus());
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "";
-        if (msg.includes("401") || msg.includes("402") || !getStoredSession()) {
-          window.clearInterval(timer);
-        }
+      } catch {
+        /* backend may still be starting */
       }
-    }, 1500);
+    }, 1800);
 
     const handleClose = () => {
       try {
@@ -330,78 +386,20 @@ export function VoiceAssistant() {
       window.clearInterval(timer);
       window.removeEventListener("beforeunload", handleClose);
       window.removeEventListener("pagehide", handleClose);
+      stopBrowserMic();
+      stopWakeListener();
       try {
         wsRef.current?.close();
       } catch {
         /* ignore */
       }
     };
-  }, [execute]);
-
-  const toggleSleep = async () => {
-    try {
-      if (status?.state === "SLEEPING" || status?.state === "PAUSED") {
-        const st = await api.voiceWake();
-        setStatus(st);
-        const msg = "Yo Boss! Systems online. What are we doing today?";
-        setReply(msg);
-        speakText(msg);
-      } else {
-        const st = await api.voiceSleep();
-        setStatus(st);
-        if (typeof window !== "undefined" && "speechSynthesis" in window) {
-          window.speechSynthesis.cancel();
-        }
-        setReply("Standing by, Boss. Click Wake or say 'Yo ORBIT, wake up'.");
-      }
-    } catch (error) {
-      setReply(error instanceof Error ? error.message : "Could not update ORBIT state.");
-    }
-  };
-
-  const FOLLOWUP_ACTIONS = new Set([
-    "ask_movie_watched",
-    "confirm_commit_movie",
-    "ask_series_entire_watched",
-    "ask_which_seasons_watched",
-    "confirm_commit_series",
-    "confirm_title_spelling",
-    "clarify_content_type",
-    "clarify_candidate",
-    "confirm_rewatch",
-  ]);
-
-  const stopWakeListener = useCallback(() => {
-    if (wakeRestartTimerRef.current !== null) {
-      window.clearTimeout(wakeRestartTimerRef.current);
-      wakeRestartTimerRef.current = null;
-    }
-    try {
-      wakeRecRef.current?.stop();
-    } catch {
-      /* ignore */
-    }
-    wakeRecRef.current = null;
-    setWakeListening(false);
-  }, []);
-
-  const stopBrowserMic = useCallback(() => {
-    if (silenceCommitTimerRef.current !== null) {
-      window.clearTimeout(silenceCommitTimerRef.current);
-      silenceCommitTimerRef.current = null;
-    }
-    try {
-      recRef.current?.stop();
-    } catch {
-      /* ignore */
-    }
-    recRef.current = null;
-    setMicActive(false);
-  }, []);
+  }, [execute, handleExitAssistant, stopBrowserMic, stopWakeListener]);
 
   const pickBestTranscript = (resList: any): string => {
     if (!resList || !resList.length) return "";
-    const commandHint = /\b(orbit|add|watched|watchlist|pending|yes|no|haan|nahi|season|rate|recommend|exit|abort|cancel)\b/i;
+    const commandHint =
+      /\b(orbit|add|remove|delete|watched|watchlist|pending|yes|no|haan|nahi|season|rate|recommend|exit|abort|cancel|stop)\b/i;
     let best = (resList[0]?.transcript || "").trim();
     for (let k = 0; k < Math.min(3, resList.length); k++) {
       const cand = (resList[k]?.transcript || "").trim();
@@ -413,29 +411,40 @@ export function VoiceAssistant() {
     return best;
   };
 
+  const sendCommandTextRef = useRef<(cmdText: string, viaVoice?: boolean) => Promise<void>>(async () => {});
+
   const startBrowserMic = useCallback(() => {
     if (typeof window === "undefined") return;
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
     if (!SpeechRec) {
       setReply("Browser microphone SpeechRecognition is unavailable here; type your command below, Boss.");
+      setOrbitState("ERROR");
       return;
     }
     if (recRef.current) {
       stopBrowserMic();
+      setOrbitState("IDLE_READY");
       return;
     }
     stopWakeListener();
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+    isSpeakingRef.current = false;
     finalBufferRef.current = "";
+
     const rec = new SpeechRec();
     rec.lang = sttLangRef.current;
     rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 3;
     recRef.current = rec;
-    rec.onstart = () => setMicActive(true);
+
+    rec.onstart = () => {
+      setMicActive(true);
+      setOrbitState("LISTENING");
+      console.info("[ORBIT:WAKE] MICROPHONE_STARTED STT_STARTED");
+    };
     rec.onend = () => {
       if (silenceCommitTimerRef.current !== null) {
         window.clearTimeout(silenceCommitTimerRef.current);
@@ -445,10 +454,19 @@ export function VoiceAssistant() {
       finalBufferRef.current = "";
       recRef.current = null;
       setMicActive(false);
+      console.info("[ORBIT:WAKE] MICROPHONE_STOPPED STT_COMPLETED");
       if (leftover) {
         lastInputWasVoiceRef.current = true;
         setTranscript(leftover);
-        void sendCommandText(leftover, true);
+        void sendCommandTextRef.current(leftover, true);
+      } else if (uiStateRef.current === "LISTENING") {
+        setOrbitState("IDLE_READY");
+        if (wakeEnabledRef.current && !hardwareListeningRef.current && !tabHiddenRef.current) {
+          window.setTimeout(() => {
+            console.info("[ORBIT:WAKE] WAKE_LISTENER_RESTARTED");
+            startWakeListenerRef.current();
+          }, 250);
+        }
       }
     };
     rec.onerror = (err: any) => {
@@ -459,29 +477,35 @@ export function VoiceAssistant() {
       finalBufferRef.current = "";
       recRef.current = null;
       setMicActive(false);
-      if (err?.error === "not-allowed") {
+      if (err?.error === "not-allowed" || err?.error === "service-not-allowed") {
+        console.warn("[ORBIT:WAKE] MICROPHONE_PERMISSION_DENIED");
         activeConversationRef.current = false;
         setWakeEnabled(false);
         wakeEnabledRef.current = false;
+        setOrbitState("ERROR");
         setReply("Microphone permission was blocked by the browser, Boss. Allow mic access and try again.");
       } else if (err?.error === "no-speech") {
-        // Allow brief thinking pause once; after 2 silent windows return to background wake-word listening
         noSpeechCountRef.current += 1;
         if (noSpeechCountRef.current >= 2) {
           activeConversationRef.current = false;
           noSpeechCountRef.current = 0;
-          if (wakeEnabledRef.current && !tabHiddenRef.current) {
-            window.setTimeout(() => startWakeListener(), 250);
+          setOrbitState("IDLE_READY");
+          if (wakeEnabledRef.current && !hardwareListeningRef.current && !tabHiddenRef.current) {
+            window.setTimeout(() => startWakeListenerRef.current(), 250);
           }
         } else if (activeConversationRef.current && !tabHiddenRef.current) {
           window.setTimeout(() => startBrowserMic(), 200);
+        } else {
+          setOrbitState("IDLE_READY");
         }
       } else if (err?.error && err.error !== "aborted") {
+        setOrbitState("ERROR");
         setReply(`Microphone error (${err.error}), Boss.`);
       }
     };
     rec.onresult = (e: any) => {
       noSpeechCountRef.current = 0;
+      console.info("[ORBIT:WAKE] AUDIO_STREAM_RECEIVED");
       let interim = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i];
@@ -496,15 +520,21 @@ export function VoiceAssistant() {
       const liveText = `${finalBufferRef.current} ${interim}`.trim();
       if (liveText) setTranscript(liveText);
 
+      if (liveText && EXIT_COMMAND_RE.test(liveText)) {
+        finalBufferRef.current = "";
+        void handleExitAssistant(true);
+        return;
+      }
+
       if (silenceCommitTimerRef.current !== null) {
         window.clearTimeout(silenceCommitTimerRef.current);
       }
       if (finalBufferRef.current || interim) {
-        // Adaptive endpointing: give extra time if user pauses mid-clause
-        const trailingClause = /\b(?:and|or|but|about|in|of|to|for|with|like|is|are|was|were|the|a|an|which|what|how|who|when|where)$/i.test(
-          liveText
-        );
-        const waitMs = trailingClause ? 1450 : 900;
+        const trailingClause =
+          /\b(?:and|or|but|about|in|of|to|for|with|like|is|are|was|were|the|a|an|which|what|how|who|when|where)$/i.test(
+            liveText
+          );
+        const waitMs = trailingClause ? 1350 : 850;
         silenceCommitTimerRef.current = window.setTimeout(() => {
           const spoken = (finalBufferRef.current || interim).trim();
           finalBufferRef.current = "";
@@ -517,46 +547,73 @@ export function VoiceAssistant() {
           recRef.current = null;
           setMicActive(false);
           if (spoken) {
-            // Self-echo guard: ignore if mic picked up ORBIT's own TTS output
             const spLow = spoken.toLowerCase();
             const withinEchoWindow = Date.now() - lastSpokenAtRef.current < 2500;
-            if (withinEchoWindow && lastSpokenReplyRef.current && spLow.length > 8 && lastSpokenReplyRef.current.includes(spLow)) {
+            if (
+              withinEchoWindow &&
+              lastSpokenReplyRef.current &&
+              spLow.length > 8 &&
+              lastSpokenReplyRef.current.includes(spLow)
+            ) {
               if (activeConversationRef.current && !tabHiddenRef.current) startBrowserMic();
               return;
             }
             lastInputWasVoiceRef.current = true;
             setTranscript(spoken);
-            void sendCommandText(spoken, true);
+            void sendCommandTextRef.current(spoken, true);
           }
         }, waitMs);
       }
     };
-    try {
-      rec.start();
-    } catch {
-      recRef.current = null;
-      setMicActive(false);
-    }
-  }, [stopBrowserMic, stopWakeListener]);
+
+    window.setTimeout(() => {
+      try {
+        rec.start();
+      } catch {
+        recRef.current = null;
+        setMicActive(false);
+      }
+    }, 180);
+  }, [handleExitAssistant, setOrbitState, stopBrowserMic, stopWakeListener]);
 
   const startWakeListener = useCallback(() => {
-    if (typeof window === "undefined" || !wakeEnabledRef.current || tabHiddenRef.current || isSpeakingRef.current) return;
+    if (
+      typeof window === "undefined" ||
+      !wakeEnabledRef.current ||
+      hardwareListeningRef.current ||
+      tabHiddenRef.current ||
+      isSpeakingRef.current
+    ) {
+      return;
+    }
     if (recRef.current || wakeRecRef.current) return;
-    const scheduleWakeRetry = (delay = 500) => {
-      if (wakeRestartTimerRef.current === null && wakeEnabledRef.current && !recRef.current) {
+
+    const scheduleWakeRetry = (delay = 550) => {
+      if (
+        wakeRestartTimerRef.current === null &&
+        wakeEnabledRef.current &&
+        !hardwareListeningRef.current &&
+        !recRef.current &&
+        !tabHiddenRef.current
+      ) {
         wakeRestartTimerRef.current = window.setTimeout(() => {
           wakeRestartTimerRef.current = null;
           startWakeListener();
         }, delay);
       }
     };
+
     if ("speechSynthesis" in window && window.speechSynthesis.speaking) {
       scheduleWakeRetry(500);
       return;
     }
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) return;
+    if (!SpeechRec) {
+      console.warn("[ORBIT:WAKE] WAKE_ENGINE_FAILED (SpeechRecognition unavailable)");
+      return;
+    }
 
+    console.info("[ORBIT:WAKE] WAKE_ENGINE_INITIALIZING");
     const wakeRec = new SpeechRec();
     wakeRec.lang = sttLangRef.current;
     wakeRec.continuous = true;
@@ -564,11 +621,15 @@ export function VoiceAssistant() {
     wakeRec.maxAlternatives = 3;
     wakeRecRef.current = wakeRec;
 
-    wakeRec.onstart = () => setWakeListening(true);
+    wakeRec.onstart = () => {
+      setWakeListening(true);
+      console.info("[ORBIT:WAKE] WAKE_ENGINE_READY MICROPHONE_PERMISSION_GRANTED MICROPHONE_STARTED");
+    };
     wakeRec.onend = () => {
       wakeRecRef.current = null;
       setWakeListening(false);
-      if (wakeEnabledRef.current && !recRef.current) {
+      console.info("[ORBIT:WAKE] MICROPHONE_STOPPED");
+      if (wakeEnabledRef.current && !hardwareListeningRef.current && !recRef.current && !tabHiddenRef.current) {
         scheduleWakeRetry(450);
       }
     };
@@ -576,36 +637,56 @@ export function VoiceAssistant() {
       wakeRecRef.current = null;
       setWakeListening(false);
       if (err?.error === "not-allowed" || err?.error === "service-not-allowed") {
+        console.warn("[ORBIT:WAKE] MICROPHONE_PERMISSION_DENIED WAKE_ENGINE_FAILED");
         wakeEnabledRef.current = false;
         setWakeEnabled(false);
         setReply("Microphone permission needed for 'Hey Orbit' wake word, Boss. Click the mic or allow access.");
-      } else {
-        scheduleWakeRetry(600);
+      } else if (err?.error !== "aborted") {
+        console.warn("[ORBIT:WAKE] WAKE_ENGINE_FAILED error=", err?.error);
+        scheduleWakeRetry(650);
       }
     };
     wakeRec.onresult = async (e: any) => {
       if (isSpeakingRef.current) return;
+      console.info("[ORBIT:WAKE] AUDIO_STREAM_RECEIVED");
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i];
-        const raw = (res?.[0]?.transcript || "").trim();
-        if (!raw) continue;
-        // Match "hey orbit", "yo orbit", "orbit", or common STT variants like "hey or bit"
-        const wakeMatch = raw.match(/\b(?:(?:hey|yo)\s+)?(?:orbit|or\s*bit|orvit)\b/i);
-        if (!wakeMatch) continue;
+        let matchedRaw = "";
+        let wakeMatch: RegExpMatchArray | null = null;
+        let conf = 0.0;
+        for (let alt = 0; alt < Math.min(3, res.length); alt++) {
+          const cand = (res?.[alt]?.transcript || "").trim();
+          if (!cand) continue;
+          const m = cand.match(WAKE_PHRASE_RE);
+          if (m) {
+            matchedRaw = cand;
+            wakeMatch = m;
+            conf = Number(res?.[alt]?.confidence ?? 0.85);
+            break;
+          }
+        }
+        if (!wakeMatch || !matchedRaw) continue;
 
-        // Wait for final result if user appears to be speaking a longer inline command
-        const afterWake = raw.slice((wakeMatch.index ?? 0) + wakeMatch[0].length).replace(/^[,:\s]+/, "").trim();
+        const afterWake = matchedRaw
+          .slice((wakeMatch.index ?? 0) + wakeMatch[0].length)
+          .replace(/^[,:\s]+/, "")
+          .trim();
         if (afterWake && !res.isFinal) {
           continue;
         }
 
+        console.info(`[ORBIT:WAKE] WAKE_PHRASE_DETECTED WAKE_CONFIDENCE=${conf.toFixed(2)}`);
         stopWakeListener();
+        setOrbitState("WAKE_DETECTED");
+        console.info("[ORBIT:WAKE] ORBIT_ACTIVATED");
         activeConversationRef.current = true;
         noSpeechCountRef.current = 0;
+
         if (sleepingRef.current) {
           try {
             const st = await api.voiceWake();
             setStatus(st);
+            sleepingRef.current = false;
           } catch {
             /* ignore */
           }
@@ -613,16 +694,19 @@ export function VoiceAssistant() {
 
         const isOnlyWakeUp = !afterWake || /^(?:wake\s*up|please|are\s+you\s+there)$/i.test(afterWake);
         if (isOnlyWakeUp) {
+          const epoch = sessionEpochRef.current;
           const msg = sleepingRef.current ? "Welcome back, Boss. I'm listening." : "Yes?";
           setReply(msg);
-          speakText(msg, () => {
+          speakText(msg, epoch, () => {
             window.setTimeout(() => {
-              if (!recRef.current && !tabHiddenRef.current) startBrowserMic();
+              if (epoch === sessionEpochRef.current && !recRef.current && !tabHiddenRef.current) {
+                startBrowserMic();
+              }
             }, 150);
           });
         } else {
           setTranscript(afterWake);
-          void sendCommandText(afterWake, true);
+          void sendCommandTextRef.current(afterWake, true);
         }
         break;
       }
@@ -633,100 +717,149 @@ export function VoiceAssistant() {
     } catch {
       wakeRecRef.current = null;
       setWakeListening(false);
-      scheduleWakeRetry(600);
     }
-  }, [speakText, startBrowserMic, stopWakeListener]);
+  }, [setOrbitState, speakText, startBrowserMic, stopWakeListener]);
 
-  const sendCommandText = async (cmdText: string, viaVoice = false) => {
-    const cleanCmd = cmdText.trim();
-    if (!cleanCmd) return;
-    const now = Date.now();
-    if (
-      viaVoice &&
-      lastSubmittedRef.current.text.toLowerCase() === cleanCmd.toLowerCase() &&
-      now - lastSubmittedRef.current.ts < 1800
-    ) {
-      console.debug("[ORBIT:DIAG] Ignored duplicate voice request");
-      return;
-    }
-    lastSubmittedRef.current = { text: cleanCmd, ts: now };
-    const reqId = ++activeRequestIdRef.current;
-    const startedAt = performance.now();
-    console.debug(`[ORBIT:DIAG] Request #${reqId} started`);
+  startWakeListenerRef.current = startWakeListener;
 
-    lastInputWasVoiceRef.current = viaVoice;
-    setBusy(true);
-    try {
-      const result = await api.voiceCommand(cleanCmd);
-      if (reqId !== activeRequestIdRef.current) {
-        console.debug(`[ORBIT:DIAG] Request #${reqId} superseded; discarding stale response`);
+  useEffect(() => {
+    const onVisibility = () => {
+      const hidden = document.visibilityState !== "visible";
+      tabHiddenRef.current = hidden;
+      setTabPaused(hidden);
+      if (hidden) {
+        stopBrowserMic();
+        stopWakeListener();
+      } else if (wakeEnabledRef.current && !hardwareListeningRef.current && !recRef.current && !isSpeakingRef.current) {
+        window.setTimeout(() => {
+          console.info("[ORBIT:WAKE] WAKE_LISTENER_RESTARTED");
+          startWakeListener();
+        }, 300);
+      }
+    };
+    const onUserGesture = () => {
+      if (
+        wakeEnabledRef.current &&
+        !hardwareListeningRef.current &&
+        !recRef.current &&
+        !wakeRecRef.current &&
+        !tabHiddenRef.current &&
+        !isSpeakingRef.current
+      ) {
+        startWakeListener();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pointerdown", onUserGesture, { passive: true });
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pointerdown", onUserGesture);
+    };
+  }, [startWakeListener, stopBrowserMic, stopWakeListener]);
+
+  const sendCommandText = useCallback(
+    async (cmdText: string, viaVoice = false) => {
+      const cleanCmd = cmdText.trim();
+      if (!cleanCmd) return;
+
+      if (EXIT_COMMAND_RE.test(cleanCmd)) {
+        await handleExitAssistant(true);
         return;
       }
-      console.debug(`[ORBIT:DIAG] Request #${reqId} completed in ${Math.round(performance.now() - startedAt)}ms`);
-      const actionTaken = result.agent?.action_taken || "";
-      if (result.exited || actionTaken === "voice_exit") {
-        handleExitAssistant();
-        setText("");
+
+      const now = Date.now();
+      if (lastSubmittedRef.current.text === cleanCmd.toLowerCase() && now - lastSubmittedRef.current.ts < 1200) {
         return;
       }
-      setReply(result.reply);
-      const cands = result.agent?.data?.candidates;
-      setCandidates(Array.isArray(cands) && (actionTaken === "clarify_content_type" || actionTaken === "clarify_candidate") ? cands : []);
-      setConfirmation(result.requires_confirmation ? result.confirmation_token || null : null);
-      if (!result.sleeping) {
-        const endConv = /\b(?:that'?s\s+all|goodbye|bye|stop\s+listening|never\s*mind)\b/i.test(cmdText);
-        if (endConv) {
-          activeConversationRef.current = false;
+      lastSubmittedRef.current = { text: cleanCmd.toLowerCase(), ts: now };
+
+      const reqId = ++activeRequestIdRef.current;
+      const epochAtStart = sessionEpochRef.current;
+
+      lastInputWasVoiceRef.current = viaVoice;
+      setBusy(true);
+      setOrbitState("PROCESSING");
+      try {
+        const result = await api.voiceCommand(cleanCmd);
+        if (reqId !== activeRequestIdRef.current || epochAtStart !== sessionEpochRef.current) {
+          return;
         }
-        const shouldReopenMic =
-          viaVoice &&
-          !endConv &&
-          (activeConversationRef.current || Boolean(result.waiting_for_answer) || FOLLOWUP_ACTIONS.has(actionTaken));
-        speakText(
-          result.reply,
-          () => {
+        const actionTaken = result.agent?.action_taken || "";
+        if (result.exited || actionTaken === "voice_exit") {
+          await handleExitAssistant(false);
+          return;
+        }
+
+        setOrbitState("EXECUTING_COMMAND");
+        setReply(result.reply);
+        const cands = result.agent?.data?.candidates;
+        setCandidates(
+          Array.isArray(cands) &&
+            (actionTaken === "clarify_content_type" ||
+              actionTaken === "clarify_candidate" ||
+              actionTaken === "delete_clarify_franchise" ||
+              actionTaken === "delete_title_not_resolved")
+            ? cands
+            : []
+        );
+        setConfirmation(result.requires_confirmation ? result.confirmation_token || null : null);
+
+        if (!result.sleeping) {
+          const shouldReopenMic =
+            viaVoice &&
+            (activeConversationRef.current || Boolean(result.waiting_for_answer) || FOLLOWUP_ACTIONS.has(actionTaken));
+          speakText(result.reply, epochAtStart, () => {
             window.setTimeout(() => {
-              if (tabHiddenRef.current) return;
+              if (tabHiddenRef.current || epochAtStart !== sessionEpochRef.current) return;
               if (shouldReopenMic) {
                 if (!recRef.current) startBrowserMic();
-              } else if (wakeEnabledRef.current && !recRef.current) {
-                startWakeListener();
+              } else {
+                setOrbitState("IDLE_READY");
+                if (wakeEnabledRef.current && !hardwareListeningRef.current && !recRef.current) {
+                  console.info("[ORBIT:WAKE] WAKE_LISTENER_RESTARTED");
+                  startWakeListener();
+                }
               }
             }, 150);
-          }
-        );
-      } else {
-        activeConversationRef.current = false;
-        if (wakeEnabledRef.current && !recRef.current && !tabHiddenRef.current) {
-          window.setTimeout(() => startWakeListener(), 250);
-        }
-      }
-      setStatus((prev) =>
-        prev
-          ? {
-              ...prev,
-              conversation_state: result.conversation_state ?? prev.conversation_state,
-              waiting_for_answer: Boolean(result.waiting_for_answer),
-              expected_answer_type: result.expected_answer_type ?? null,
-            }
-          : prev
-      );
-      setText("");
-    } catch (error) {
-      if (reqId === activeRequestIdRef.current) {
-        const msg = error instanceof Error ? error.message : "Command failed.";
-        if (msg.includes("402") || msg.includes("AI_SUBSCRIPTION_REQUIRED")) {
-          setReply("Unlock Orbit AI with a monthly subscription to use AI voice commands. Visit /subscription to subscribe.");
+          });
         } else {
-          setReply(msg);
+          activeConversationRef.current = false;
+          setOrbitState("IDLE_READY");
+          if (wakeEnabledRef.current && !hardwareListeningRef.current && !recRef.current && !tabHiddenRef.current) {
+            window.setTimeout(() => startWakeListener(), 250);
+          }
+        }
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                conversation_state: result.conversation_state ?? prev.conversation_state,
+                waiting_for_answer: Boolean(result.waiting_for_answer),
+                expected_answer_type: result.expected_answer_type ?? null,
+              }
+            : prev
+        );
+        setText("");
+      } catch (error) {
+        if (reqId === activeRequestIdRef.current && epochAtStart === sessionEpochRef.current) {
+          const msg = error instanceof Error ? error.message : "Command failed.";
+          setOrbitState("ERROR");
+          if (msg.includes("402") || msg.includes("AI_SUBSCRIPTION_REQUIRED")) {
+            setReply("Unlock Orbit AI with a monthly subscription to use AI voice commands. Visit /subscription to subscribe.");
+          } else {
+            setReply(msg);
+          }
+        }
+      } finally {
+        if (reqId === activeRequestIdRef.current && epochAtStart === sessionEpochRef.current) {
+          setBusy(false);
         }
       }
-    } finally {
-      if (reqId === activeRequestIdRef.current) {
-        setBusy(false);
-      }
-    }
-  };
+    },
+    [handleExitAssistant, setOrbitState, speakText, startBrowserMic, startWakeListener]
+  );
+
+  sendCommandTextRef.current = sendCommandText;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -735,98 +868,76 @@ export function VoiceAssistant() {
 
   const confirm = async (approved: boolean) => {
     if (!confirmation) return;
+    const epochAtStart = sessionEpochRef.current;
     try {
-      await api.agentConfirm(confirmation, approved);
-      const msg = approved ? "Confirmed and executed, Boss." : "Cancelled, Boss. No changes were made.";
-      setReply(msg);
-      speakText(msg);
-    } catch (error) {
-      setReply(error instanceof Error ? error.message : "Could not resolve the pending action.");
-    } finally {
+      const res = await api.agentConfirm(confirmation, approved);
+      if (epochAtStart !== sessionEpochRef.current) return;
       setConfirmation(null);
+      const msg = approved ? res.action?.result_summary || "Executed, Boss." : "Cancelled, Boss.";
+      setReply(msg);
+      if (lastInputWasVoiceRef.current) {
+        speakText(msg, epochAtStart);
+      } else {
+        setOrbitState("IDLE_READY");
+      }
+    } catch (err) {
+      setOrbitState("ERROR");
+      setReply(err instanceof Error ? err.message : "Confirmation failed.");
     }
   };
 
-  const sleeping = status?.state === "SLEEPING";
-
-  useEffect(() => {
-    sleepingRef.current = sleeping;
-  }, [sleeping]);
-
-  useEffect(() => {
-    busyRef.current = busy;
-  }, [busy]);
-
-  // Auto-pause mic when user switches to another browser tab; resume when returning to ORBIT
-  useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onVisChange = () => {
-      const hidden = document.hidden;
-      tabHiddenRef.current = hidden;
-      setTabPaused(hidden);
-      if (hidden) {
-        stopWakeListener();
-        stopBrowserMic();
+  const toggleSleep = async () => {
+    try {
+      if (status?.state === "SLEEPING" || sleepingRef.current) {
+        const st = await api.voiceWake();
+        setStatus(st);
+        sleepingRef.current = false;
+        const msg = "ORBIT READY. Systems online, Boss.";
+        setReply(msg);
+        setOrbitState("IDLE_READY");
+        speakText(msg, sessionEpochRef.current);
+      } else {
+        const st = await api.voiceSleep();
+        setStatus(st);
+        sleepingRef.current = true;
         if (typeof window !== "undefined" && "speechSynthesis" in window) {
           window.speechSynthesis.cancel();
         }
-        setSpeaking(false);
-      } else if (wakeEnabledRef.current && !recRef.current && !busyRef.current) {
-        window.setTimeout(() => startWakeListener(), 250);
+        setOrbitState("IDLE_READY");
+        setReply("Standing by, Boss. Say 'Hey Orbit' anytime.");
       }
-    };
-    document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [startWakeListener, stopBrowserMic, stopWakeListener]);
-
-  // 3-second Mic Watchdog: ensures ORBIT never silently drops listening mid-conversation
-  useEffect(() => {
-    const watchdog = window.setInterval(() => {
-      if (
-        !tabHiddenRef.current &&
-        wakeEnabledRef.current &&
-        !busyRef.current &&
-        !recRef.current &&
-        !wakeRecRef.current &&
-        !(typeof window !== "undefined" && "speechSynthesis" in window && window.speechSynthesis.speaking)
-      ) {
-        startWakeListener();
-      }
-    }, 3000);
-    return () => window.clearInterval(watchdog);
-  }, [startWakeListener]);
-
-  useEffect(() => {
-    wakeEnabledRef.current = wakeEnabled;
-    if (wakeEnabled && !micActive && !busy && !tabHiddenRef.current) {
-      const t = window.setTimeout(() => startWakeListener(), 300);
-      return () => window.clearTimeout(t);
+    } catch (error) {
+      setOrbitState("ERROR");
+      setReply(error instanceof Error ? error.message : "Could not update ORBIT state.");
     }
-    if (!wakeEnabled) {
-      stopWakeListener();
-    }
-  }, [wakeEnabled, micActive, busy, startWakeListener, stopWakeListener]);
+  };
 
-  useEffect(() => {
-    return () => stopWakeListener();
-  }, [stopWakeListener]);
-
+  const sleeping = Boolean(status?.sleeping || sleepingRef.current);
   const bargeIn = () => {
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
     setSpeaking(false);
+    isSpeakingRef.current = false;
+    activeConversationRef.current = true;
     startBrowserMic();
   };
 
   return (
     <section
       aria-label="ORBIT AI Assistant"
-      className="fixed bottom-4 right-4 z-40 w-[min(390px,calc(100vw-2rem))] rounded-2xl bg-slate-950/90 backdrop-blur-xl border border-cyan-400/30 shadow-[0_0_40px_rgba(34,211,238,0.18)] p-3.5"
+      style={{
+        background: "rgba(15, 18, 30, 0.18)",
+        backdropFilter: "blur(12px)",
+        WebkitBackdropFilter: "blur(12px)",
+        border: "1px solid rgba(255, 255, 255, 0.12)",
+        boxShadow: "0 8px 32px rgba(0, 0, 0, 0.12)",
+      }}
+      className="fixed bottom-4 right-4 z-40 w-[min(390px,calc(100vw-2rem))] rounded-2xl p-3.5"
     >
-      <div className="flex items-center justify-between gap-2 pb-2 border-b border-cyan-500/15">
+      <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/10">
         <div className="flex items-center gap-2.5">
-          {/* Realistic Multi-Ring ORBIT Core */}
+          {/* Multi-Ring ORBIT Core */}
           <button
             type="button"
             onClick={bargeIn}
@@ -836,7 +947,7 @@ export function VoiceAssistant() {
             <div
               className={`absolute inset-0 rounded-full border border-dashed ${
                 tabPaused || sleeping
-                  ? "border-slate-600/50"
+                  ? "border-slate-500/50"
                   : micActive
                   ? "border-cyan-300 animate-spin"
                   : "border-cyan-400/60 animate-[spin_10s_linear_infinite]"
@@ -845,7 +956,7 @@ export function VoiceAssistant() {
             <div
               className={`absolute inset-1 rounded-full border ${
                 tabPaused || sleeping
-                  ? "border-slate-700"
+                  ? "border-slate-600/60"
                   : speaking
                   ? "border-emerald-400 animate-ping"
                   : micActive
@@ -854,9 +965,11 @@ export function VoiceAssistant() {
               }`}
             />
             <div
-              className={`w-3 h-3 rounded-full shadow-[0_0_12px_currentColor] ${
+              className={`w-3 h-3 rounded-full shadow-[0_0_10px_currentColor] ${
                 tabPaused || sleeping
-                  ? "bg-slate-500 text-slate-500"
+                  ? "bg-slate-400 text-slate-400"
+                  : uiState === "ERROR"
+                  ? "bg-rose-400 text-rose-400"
                   : speaking
                   ? "bg-emerald-400 text-emerald-400"
                   : "bg-cyan-400 text-cyan-400"
@@ -865,22 +978,24 @@ export function VoiceAssistant() {
           </button>
           <div>
             <div className="text-xs font-bold tracking-widest text-white flex items-center gap-1.5">
-              ORBIT <span className="text-[9px] font-normal text-cyan-400/70">OS</span>
+              ORBIT <span className="text-[9px] font-normal text-cyan-300/80">OS</span>
               <span
                 className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                   tabPaused
-                    ? "bg-slate-800 text-amber-300"
+                    ? "bg-slate-900/50 text-amber-300"
                     : sleeping
-                    ? "bg-slate-800 text-slate-400"
-                    : busy
-                    ? "bg-amber-500/20 text-amber-300"
+                    ? "bg-slate-900/50 text-slate-300"
+                    : uiState === "ERROR"
+                    ? "bg-rose-500/25 text-rose-200"
+                    : busy || uiState === "PROCESSING"
+                    ? "bg-amber-500/25 text-amber-200"
                     : speaking
-                    ? "bg-emerald-500/20 text-emerald-300"
+                    ? "bg-emerald-500/25 text-emerald-200"
                     : status?.waiting_for_answer
                     ? "bg-cyan-500/25 text-cyan-200 animate-pulse"
                     : status?.hardware_listening || micActive || wakeListening
-                    ? "bg-cyan-500/20 text-cyan-300"
-                    : "bg-blue-500/20 text-blue-300"
+                    ? "bg-cyan-500/20 text-cyan-200"
+                    : "bg-blue-500/20 text-cyan-200"
                 }`}
               >
                 {tabPaused
@@ -889,7 +1004,9 @@ export function VoiceAssistant() {
                   ? wakeListening
                     ? "SLEEPING (HEY ORBIT)"
                     : "SLEEPING"
-                  : busy
+                  : uiState === "ERROR"
+                  ? "ERROR"
+                  : busy || uiState === "PROCESSING"
                   ? "THINKING"
                   : speaking
                   ? "SPEAKING"
@@ -899,10 +1016,10 @@ export function VoiceAssistant() {
                   ? "LISTENING"
                   : wakeListening
                   ? "HEY ORBIT READY"
-                  : "READY"}
+                  : "ORBIT READY"}
               </span>
             </div>
-            {(micActive || speaking || wakeListening) && !tabPaused && (
+            {(micActive || speaking || wakeListening || status?.hardware_listening) && !tabPaused && (
               <div className="mt-1 flex items-center gap-0.5 h-2">
                 {[1, 2, 3, 4, 5].map((bar) => (
                   <span
@@ -912,7 +1029,7 @@ export function VoiceAssistant() {
                         ? "bg-emerald-400 animate-pulse h-2"
                         : micActive
                         ? "bg-cyan-300 animate-bounce h-2"
-                        : "bg-cyan-500/50 h-1"
+                        : "bg-cyan-400/60 h-1"
                     }`}
                     style={{ animationDelay: `${bar * 80}ms` }}
                   />
@@ -930,11 +1047,11 @@ export function VoiceAssistant() {
               sttLangRef.current = next;
               setSttLang(next);
               stopWakeListener();
-              if (wakeEnabledRef.current && !recRef.current && !tabHiddenRef.current) {
+              if (wakeEnabledRef.current && !hardwareListeningRef.current && !recRef.current && !tabHiddenRef.current) {
                 window.setTimeout(() => startWakeListener(), 200);
               }
             }}
-            className="rounded-lg px-1.5 py-1 text-[9px] font-semibold border border-cyan-500/25 text-cyan-300 hover:bg-cyan-500/15"
+            className="rounded-lg px-1.5 py-1 text-[9px] font-semibold border border-white/15 text-cyan-200 hover:bg-white/10"
             title="Switch speech recognition accent/language (EN-IN / EN-US / HI-IN)"
           >
             {sttLang.toUpperCase()}
@@ -942,17 +1059,17 @@ export function VoiceAssistant() {
           <button
             type="button"
             onClick={() => setSpeakOut((v) => !v)}
-            className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800/80"
+            className="rounded-lg p-1.5 text-slate-200 hover:bg-white/10"
             title={speakOut ? "Mute voice output" : "Enable voice output"}
           >
-            {speakOut ? <Volume2 className="h-3.5 w-3.5 text-cyan-300" /> : <VolumeX className="h-3.5 w-3.5 text-slate-500" />}
+            {speakOut ? <Volume2 className="h-3.5 w-3.5 text-cyan-300" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
           </button>
           <button
             type="button"
             onClick={startBrowserMic}
             disabled={sleeping}
             className={`rounded-lg p-1.5 transition-colors ${
-              micActive ? "bg-cyan-500/30 text-cyan-200" : "text-slate-300 hover:bg-slate-800/80"
+              micActive ? "bg-cyan-500/30 text-cyan-200" : "text-slate-200 hover:bg-white/10"
             } disabled:opacity-40`}
             title="Speak to ORBIT"
           >
@@ -960,17 +1077,8 @@ export function VoiceAssistant() {
           </button>
           <button
             type="button"
-            onClick={() => void handleNewConversation()}
-            title="Start a new conversation without deleting library data"
-            className="flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium border border-cyan-500/20 bg-slate-900 text-cyan-200 hover:bg-cyan-500/15"
-          >
-            <RotateCcw className="h-3 w-3" />
-            New Chat
-          </button>
-          <button
-            type="button"
             onClick={toggleSleep}
-            className="rounded-lg px-2 py-1 text-[10px] font-medium border border-cyan-500/30 text-cyan-200 hover:bg-cyan-500/15 flex items-center gap-1"
+            className="rounded-lg px-2 py-1 text-[10px] font-medium border border-white/15 text-cyan-100 hover:bg-white/10 flex items-center gap-1"
             title={sleeping ? "Wake ORBIT" : "Put ORBIT to sleep"}
           >
             {sleeping ? <Sun className="h-3 w-3" /> : <Moon className="h-3 w-3" />}
@@ -979,9 +1087,9 @@ export function VoiceAssistant() {
         </div>
       </div>
 
-      {transcript && <p className="mt-2 text-[11px] text-slate-400 truncate">Boss: {transcript}</p>}
+      {transcript && <p className="mt-2 text-[11px] text-slate-200/90 truncate drop-shadow-sm">Boss: {transcript}</p>}
       {reply && (
-        <p className="mt-2 rounded-lg bg-slate-950/70 border border-cyan-500/15 px-2.5 py-2 text-xs text-slate-100 leading-relaxed">
+        <p className="mt-2 rounded-lg bg-slate-950/35 backdrop-blur-sm border border-white/10 px-2.5 py-2 text-xs text-white leading-relaxed drop-shadow-sm">
           {reply}
         </p>
       )}
@@ -990,17 +1098,23 @@ export function VoiceAssistant() {
         <div className="mt-2 grid grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
           {candidates.slice(0, 4).map((c: any, idx: number) => (
             <button
-              key={`${c.external_id || idx}-${c.media_type}`}
+              key={`${c.external_id || c.id || idx}-${c.media_type}`}
               type="button"
-              onClick={() => void sendCommandText(c.media_type === "movie" ? "movie" : c.media_type === "series" ? "series" : String(c.release_year || idx + 1))}
-              className="flex items-center gap-2 p-1.5 rounded-lg bg-slate-900/90 border border-cyan-500/25 hover:border-cyan-400 text-left"
+              onClick={() =>
+                void sendCommandText(
+                  c.title || (c.media_type === "movie" ? "movie" : c.media_type === "series" ? "series" : String(c.release_year || idx + 1))
+                )
+              }
+              className="flex items-center gap-2 p-1.5 rounded-lg bg-slate-900/45 backdrop-blur-sm border border-white/15 hover:border-cyan-400 text-left"
             >
               {c.poster_url && (
                 <img src={c.poster_url} alt={c.title} className="w-8 h-11 object-cover rounded shrink-0" />
               )}
               <div className="min-w-0">
                 <div className="text-[11px] font-semibold text-white truncate">{c.title}</div>
-                <div className="text-[10px] text-cyan-300 uppercase">{c.media_type} {c.release_year ? `• ${c.release_year}` : ""}</div>
+                <div className="text-[10px] text-cyan-300 uppercase">
+                  {c.media_type} {c.release_year ? `• ${c.release_year}` : ""}
+                </div>
               </div>
             </button>
           ))}
@@ -1012,14 +1126,14 @@ export function VoiceAssistant() {
           <button
             type="button"
             onClick={() => confirm(true)}
-            className="flex-1 rounded-lg bg-rose-600/90 hover:bg-rose-500 px-2 py-1 text-xs font-medium text-white"
+            className="flex-1 rounded-lg bg-rose-600/85 hover:bg-rose-500 px-2 py-1 text-xs font-medium text-white"
           >
             Confirm
           </button>
           <button
             type="button"
             onClick={() => confirm(false)}
-            className="flex-1 rounded-lg bg-slate-800 hover:bg-slate-700 px-2 py-1 text-xs text-slate-200"
+            className="flex-1 rounded-lg bg-slate-800/70 hover:bg-slate-700/80 px-2 py-1 text-xs text-slate-100"
           >
             Cancel
           </button>
@@ -1038,7 +1152,7 @@ export function VoiceAssistant() {
               type="button"
               disabled={busy}
               onClick={() => void sendCommandText(chip.cmd, false)}
-              className="rounded-full border border-cyan-500/25 bg-cyan-950/40 px-2.5 py-0.5 text-[10px] text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-40 transition-colors"
+              className="rounded-full border border-white/15 bg-slate-950/30 px-2.5 py-0.5 text-[10px] text-cyan-100 hover:bg-cyan-500/20 disabled:opacity-40 transition-colors"
             >
               {chip.label}
             </button>
@@ -1050,14 +1164,14 @@ export function VoiceAssistant() {
         <input
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder={sleeping ? "Say 'Yo ORBIT, wake up'..." : "Talk to ORBIT (EN / Hindi / Hinglish)..."}
-          className="min-w-0 flex-1 rounded-lg border border-cyan-500/20 bg-slate-950/80 px-2.5 py-1.5 text-xs text-white placeholder-slate-500 focus:border-cyan-400 focus:outline-none"
+          placeholder={sleeping ? "Say 'Hey Orbit'..." : "Talk to ORBIT (EN / Hindi / Hinglish)..."}
+          className="min-w-0 flex-1 rounded-lg border border-white/15 bg-slate-950/35 px-2.5 py-1.5 text-xs text-white placeholder-slate-300/70 focus:border-cyan-400 focus:outline-none"
         />
         <button
           type="submit"
           disabled={busy || !text.trim()}
           aria-label="Send ORBIT command"
-          className="rounded-lg bg-cyan-600 hover:bg-cyan-500 px-2.5 py-1.5 text-white disabled:opacity-40 transition-colors"
+          className="rounded-lg bg-cyan-600/85 hover:bg-cyan-500 px-2.5 py-1.5 text-white disabled:opacity-40 transition-colors"
         >
           <Send className="h-3.5 w-3.5" />
         </button>

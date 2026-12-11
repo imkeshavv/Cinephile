@@ -22,6 +22,10 @@ class WakeWordService:
         "wake up orbit",
         "orbit",
     )
+    WAKE_STT_VARIANTS_RE = re.compile(
+        r"\b(?:(?:hey|yo|hi|ok|okay)\s+)?(?:orbit|or\s*bit|orvit|arbrit|morbid)\b",
+        re.I,
+    )
     SLEEP_PHRASES = (
         "orbit, sleep",
         "orbit sleep",
@@ -75,9 +79,18 @@ class WakeWordService:
     @classmethod
     def matches_wake_phrase(cls, text: str) -> bool:
         norm = re.sub(r"[^a-z0-9\s]", "", text.lower()).strip()
-        if re.search(r"\b(?:(?:hey|yo)\s+)?orbit\b", norm):
+        if not norm:
+            return False
+        if cls.WAKE_STT_VARIANTS_RE.search(norm):
             return True
         return any(re.sub(r"[^a-z0-9\s]", "", p) in norm for p in cls.WAKE_PHRASES)
+
+    @classmethod
+    def extract_after_wake(cls, text: str) -> str:
+        m = cls.WAKE_STT_VARIANTS_RE.search(text or "")
+        if not m:
+            return ""
+        return (text[m.end() :] or "").lstrip(" ,:;.!?").strip()
 
     @classmethod
     def matches_sleep_phrase(cls, text: str) -> bool:

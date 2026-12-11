@@ -226,11 +226,12 @@ class VoiceAssistant:
     def status(self) -> dict[str, Any]:
         missing = [label for label, module in self.OPTIONAL_MODULES.items() if importlib.util.find_spec(module) is None]
         tts_path = Path(os.getenv("CINEPHILE_TTS_MODEL_PATH", "")).expanduser()
-        wake_ok = self.wake_word.is_model_available()
+        onnx_wake_ok = self.wake_word.is_model_available()
         stt_ok = self.speech.is_ready()
+        wake_ok = onnx_wake_ok or stt_ok
         tts_ok = str(tts_path) != "." and self._safe_exists(tts_path) and self._safe_exists(Path(str(tts_path) + ".json"))
 
-        if not stt_ok or not tts_ok or not wake_ok:
+        if not stt_ok or not tts_ok:
             missing.append("local model files")
 
         mic_info = self.audio.check_microphone(self.config.microphone_device)
@@ -246,6 +247,7 @@ class VoiceAssistant:
             "state": self.state.value,
             "sleeping": self.state == VoiceState.SLEEPING,
             "wake_phrase": self.config.wake_phrase,
+            "wake_word_mode": "onnx" if onnx_wake_ok else ("local_stt_vad" if stt_ok else "browser_fallback"),
             "processing": "local",
             "automatic_start": True,
             "hardware_listening": hardware_listening,
@@ -300,12 +302,14 @@ class VoiceAssistant:
 
     def start(self) -> dict[str, Any]:
         with self.lock:
+            logger.info("[ORBIT:WAKE] WAKE_ENGINE_INITIALIZING")
             mic_info = self.audio.check_microphone(self.config.microphone_device)
-            wake_ok = self.wake_word.is_model_available()
+            onnx_wake_ok = self.wake_word.is_model_available()
             stt_ok = self.speech.is_ready()
+            wake_ok = onnx_wake_ok or stt_ok
 
             if not mic_info["available"] or not wake_ok or not stt_ok:
-                # Never falsely claim hardware microphone is listening when unavailable; enable manual/browser fallback
+                logger.warning("[ORBIT:WAKE] WAKE_ENGINE_FAILED mic=%s wake_ok=%s stt_ok=%s", mic_info["available"], wake_ok, stt_ok)
                 self.state = VoiceState.PAUSED if not mic_info["available"] else VoiceState.IDLE_LISTENING
                 self.error = mic_info["error"] or (
                     "Wake-word or STT model not configured; manual/browser voice fallback active."
@@ -313,7 +317,6 @@ class VoiceAssistant:
                 return self.status()
 
             if self._worker is not None and self._worker.is_alive():
-                # Avoid initializing duplicate microphone listeners
                 return self.status()
 
             if not self.audio.acquire_listener():
@@ -322,6 +325,7 @@ class VoiceAssistant:
             self.error = None
             self.state = VoiceState.INITIALIZING
             self._stop_event.clear()
+            self._tts_stop_event.clear()
             self._worker = threading.Thread(target=self._audio_loop, name="orbit-local-voice", daemon=True)
             self._worker.start()
             return self.status()
@@ -339,6 +343,7 @@ class VoiceAssistant:
         """Global high-priority Exit: stop listening, stop TTS, release mic, clear session/context, enter inactive state."""
         self._stop_event.set()
         self._tts_stop_event.set()
+        self.wake_word.wake_up()
         self.audio.release_listener()
         with self.lock:
             self._session_epoch += 1
@@ -400,7 +405,7 @@ class VoiceAssistant:
             return output.read_bytes()
 
     def _audio_loop(self) -> None:
-        """Capture audio and run WakeWordService, SpeechRecognitionService, and Piper TTS with recovery."""
+        """Capture audio and run WakeWordService (ONNX or local energy-gated STT), SpeechRecognitionService, and Piper TTS."""
         try:
             import numpy as np
             import sounddevice as sd
@@ -412,19 +417,24 @@ class VoiceAssistant:
                 piper = shutil.which("piper-tts") or str(Path(sys.executable).with_name("piper-tts.exe"))
             has_piper = bool(piper and Path(piper).is_file() and self._safe_exists(tts_path))
 
-            if not self.wake_word.load_detector():
-                raise RuntimeError("Failed to initialize local openWakeWord detector.")
+            use_onnx = self.wake_word.is_model_available() and self.wake_word.load_detector()
+            frame_seconds = 0.48 if use_onnx else 1.1
+            logger.info("[ORBIT:WAKE] WAKE_ENGINE_READY mode=%s", "onnx" if use_onnx else "local_stt_vad")
+            logger.info("[ORBIT:WAKE] MICROPHONE_STARTED device=%s", self.config.microphone_device)
 
-            frame_seconds = 0.48
             with self.lock:
                 self.state = VoiceState.SLEEPING if self.wake_word.sleeping else VoiceState.IDLE_LISTENING
                 self.error = None
 
             consecutive_errors = 0
+            logged_stream = False
             while not self._stop_event.is_set():
                 try:
                     frame = self.audio.capture_seconds(frame_seconds, self.config.microphone_device)
                     consecutive_errors = 0
+                    if not logged_stream:
+                        logger.info("[ORBIT:WAKE] AUDIO_STREAM_RECEIVED samples=%d", len(frame))
+                        logged_stream = True
                 except Exception as mic_exc:
                     consecutive_errors += 1
                     if consecutive_errors >= 3:
@@ -435,11 +445,25 @@ class VoiceAssistant:
                 if self._stop_event.is_set():
                     break
 
-                wake_res = self.wake_word.detect_frame(frame, sensitivity=self.config.sensitivity)
-                if not wake_res["detected"]:
-                    continue
+                inline_command = ""
+                if use_onnx:
+                    wake_res = self.wake_word.detect_frame(frame, sensitivity=self.config.sensitivity)
+                    if not wake_res["detected"]:
+                        continue
+                    logger.info("[ORBIT:WAKE] WAKE_PHRASE_DETECTED WAKE_CONFIDENCE=%.3f", wake_res.get("score", 1.0))
+                else:
+                    audio_f32 = frame.astype(np.float32) / 32768.0
+                    rms = float(np.sqrt(np.mean(audio_f32 ** 2))) if len(audio_f32) else 0.0
+                    if rms < 0.012:
+                        continue
+                    stt_wake = self.speech.transcribe_audio(audio_f32, language="en")
+                    wake_txt = (stt_wake.get("transcript") or "").strip()
+                    if not wake_txt or not WakeWordService.matches_wake_phrase(wake_txt):
+                        continue
+                    logger.info("[ORBIT:WAKE] WAKE_PHRASE_DETECTED WAKE_CONFIDENCE=%.3f", stt_wake.get("confidence", 0.8))
+                    inline_command = WakeWordService.extract_after_wake(wake_txt)
 
-                # Wake-word detected!
+                logger.info("[ORBIT:WAKE] ORBIT_ACTIVATED")
                 if self.wake_word.sleeping:
                     self.wake_word.wake_up()
                     with self.lock:
@@ -448,37 +472,44 @@ class VoiceAssistant:
                     self.enqueue(VoiceEvent(kind="assistant_response", payload={"text": wake_msg}))
                     if has_piper:
                         self._speak(wake_msg, piper, tts_path, sd, sf)
-                    continue
+                    if not inline_command:
+                        continue
 
                 with self.lock:
                     self.state = VoiceState.WAKE_WORD_DETECTED
-                self.enqueue(VoiceEvent(kind="assistant_response", payload={"text": "Yes, Boss?"}))
-                if has_piper:
-                    self._speak("Yes, Boss?", piper, tts_path, sd, sf)
-                if self._stop_event.is_set():
-                    break
 
-                with self.lock:
-                    self.state = VoiceState.COMMAND_LISTENING
-                cmd_pcm = self.audio.capture_seconds(self.config.command_timeout_seconds, self.config.microphone_device)
-                if self._stop_event.is_set():
-                    break
-
-                with self.lock:
-                    self.state = VoiceState.PROCESSING
-                audio_f32 = cmd_pcm.astype(np.float32) / 32768.0
-                stt_res = self.speech.transcribe_audio(audio_f32, language=self.config.language)
-                transcript = stt_res.get("transcript", "")
-                if not transcript:
-                    msg = "I didn't catch that, Boss."
-                    self.enqueue(VoiceEvent(kind="assistant_response", payload={"text": msg}))
+                if inline_command:
+                    transcript = inline_command
+                else:
+                    self.enqueue(VoiceEvent(kind="assistant_response", payload={"text": "Yes, Boss?"}))
                     if has_piper:
-                        self._speak(msg, piper, tts_path, sd, sf)
-                    with self.lock:
-                        self.state = VoiceState.IDLE_LISTENING
-                    continue
+                        self._speak("Yes, Boss?", piper, tts_path, sd, sf)
+                    if self._stop_event.is_set():
+                        break
 
-                self.enqueue(VoiceEvent(kind="transcription", payload={"text": transcript, "language": stt_res.get("language")}))
+                    with self.lock:
+                        self.state = VoiceState.COMMAND_LISTENING
+                    logger.info("[ORBIT:WAKE] STT_STARTED")
+                    cmd_pcm = self.audio.capture_seconds(self.config.command_timeout_seconds, self.config.microphone_device)
+                    if self._stop_event.is_set():
+                        break
+
+                    with self.lock:
+                        self.state = VoiceState.PROCESSING
+                    audio_f32 = cmd_pcm.astype(np.float32) / 32768.0
+                    stt_res = self.speech.transcribe_audio(audio_f32, language=self.config.language)
+                    transcript = stt_res.get("transcript", "")
+                    logger.info("[ORBIT:WAKE] STT_COMPLETED")
+                    if not transcript:
+                        msg = "I didn't catch that, Boss."
+                        self.enqueue(VoiceEvent(kind="assistant_response", payload={"text": msg}))
+                        if has_piper:
+                            self._speak(msg, piper, tts_path, sd, sf)
+                        with self.lock:
+                            self.state = VoiceState.IDLE_LISTENING
+                        continue
+
+                self.enqueue(VoiceEvent(kind="transcription", payload={"text": transcript}))
                 with self.lock:
                     self.state = VoiceState.EXECUTING
                 result = self.process_text(transcript)
@@ -493,17 +524,20 @@ class VoiceAssistant:
                         },
                     )
                 )
-                if has_piper and not self.wake_word.sleeping:
+                if has_piper and not self.wake_word.sleeping and not result.get("exited"):
                     self._speak(reply, piper, tts_path, sd, sf)
                 if self.state not in (VoiceState.PAUSED, VoiceState.SLEEPING, VoiceState.ERROR):
                     with self.lock:
                         self.state = VoiceState.IDLE_LISTENING
+                logger.info("[ORBIT:WAKE] WAKE_LISTENER_RESTARTED")
         except Exception as exc:
+            logger.error("[ORBIT:WAKE] WAKE_ENGINE_FAILED: %s", exc)
             with self.lock:
                 if not self._stop_event.is_set():
                     self.state = VoiceState.ERROR
                     self.error = f"Local voice engine stopped: {exc}"
         finally:
+            logger.info("[ORBIT:WAKE] MICROPHONE_STOPPED")
             self.audio.release_listener()
 
     def shutdown(self) -> None:
@@ -520,6 +554,7 @@ class VoiceAssistant:
                 pass
             return
         self._tts_stop_event.clear()
+        logger.info("[ORBIT:WAKE] TTS_STARTED")
         with self.lock:
             self.state = VoiceState.SPEAKING
         with tempfile.TemporaryDirectory(prefix="orbit-tts-") as temp_dir:
@@ -537,6 +572,7 @@ class VoiceAssistant:
             samples, rate = sf.read(str(output), dtype="float32")
             sd.play(samples, rate)
             sd.wait()
+        logger.info("[ORBIT:WAKE] TTS_COMPLETED")
 
     def enqueue(self, event: VoiceEvent) -> None:
         with self.lock:

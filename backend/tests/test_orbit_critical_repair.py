@@ -194,6 +194,15 @@ class OrbitCriticalRepairTests(unittest.TestCase):
         lib_ids = [item["id"] for item in self.client.get("/api/library/titles").json()["items"]]
         self.assertNotIn(m["id"], lib_ids)
 
+    def test_06_wake_word_phrase_matching_and_inline_command(self):
+        from app.services.wake_word_service import WakeWordService
+
+        for phrase in ("Hey Orbit", "Orbit", "Yo Orbit", "Hey or bit", "Hey Orbit, recommend a movie"):
+            self.assertTrue(WakeWordService.matches_wake_phrase(phrase), f"Did not match {phrase!r}")
+        self.assertEqual(WakeWordService.extract_after_wake("Hey Orbit, recommend a movie"), "recommend a movie")
+        self.assertEqual(WakeWordService.extract_after_wake("Orbit recommend a movie"), "recommend a movie")
+        self.assertEqual(WakeWordService.extract_after_wake("Hey Orbit"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

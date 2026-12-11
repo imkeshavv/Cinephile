@@ -1,9 +1,25 @@
 "use client";
 import React, { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
 import { KeyRound, Lock, MailCheck, Shield, Sparkles, UserCheck, UserPlus } from "lucide-react";
 import { api, setStoredSession } from "@/lib/api";
 
+function parseApiError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err || fallback);
+  const jsonStart = raw.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(raw.slice(jsonStart));
+      if (parsed?.detail) return String(parsed.detail);
+    } catch {
+      /* ignore */
+    }
+  }
+  return raw || fallback;
+}
+
 export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }) {
+  const router = useRouter();
   const [mode, setMode] = useState<"login" | "register" | "otp" | "forgot" | "guest">("login");
   const [adminConfigured, setAdminConfigured] = useState<boolean | null>(null);
   const [username, setUsername] = useState("");
@@ -43,22 +59,40 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    console.info("[ORBIT:UI] LOGIN_BUTTON_CLICKED");
+    console.info("[ORBIT:AUTH] LOGIN_BUTTON_CLICKED");
     setError("");
     setInfo("");
+    if (!username.trim()) {
+      setError("Please enter your username or email.");
+      return;
+    }
+    if (password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
     setBusy(true);
     try {
+      console.info("[ORBIT:AUTH] Request started: login/setup", { baseUrl: api.baseUrl, adminConfigured });
       const res = adminConfigured !== false
-        ? await api.loginAdmin(username, password)
-        : await api.setupAdmin(username || "admin", password, displayName);
+        ? await api.loginAdmin(username.trim(), password)
+        : await api.setupAdmin(username.trim() || "admin", password, displayName.trim() || "Boss");
+      console.info("[ORBIT:AUTH] Response received", { role: res.role, hasToken: Boolean(res.access_token) });
+      if (!res?.access_token) {
+        throw new Error("Invalid authentication response from server.");
+      }
       setStoredSession({
         token: res.access_token,
         role: (res.role as "admin" | "user") || "admin",
-        display_name: res.display_name || username || "Boss",
+        display_name: res.display_name || username.trim() || "Boss",
       });
+      console.info("[ORBIT:AUTH] Authentication succeeded");
+      console.info("[ORBIT:AUTH] Navigation started -> /");
       onAuthenticated();
+      router.push("/");
     } catch (err: any) {
-      setError(err.message || "Authentication failed.");
+      const msg = parseApiError(err, "Authentication failed.");
+      console.warn("[ORBIT:AUTH] Authentication failed:", msg);
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -66,22 +100,36 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
 
   const handleSendOtp = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    console.info("[ORBIT:UI] REGISTER_BUTTON_CLICKED");
+    console.info("[ORBIT:AUTH] REGISTER_BUTTON_CLICKED");
     setError("");
     setInfo("");
+    if (username.trim().length < 3) {
+      setError("Username must be at least 3 characters.");
+      return;
+    }
+    if (!email.trim() || !email.includes("@")) {
+      setError("Please enter a valid email address.");
+      return;
+    }
+    if (password.length < 8) {
+      setError("Password must be at least 8 characters.");
+      return;
+    }
     if (password !== confirmPassword) {
       setError("Passwords do not match.");
       return;
     }
     setBusy(true);
     try {
+      console.info("[ORBIT:AUTH] Request started: register/send-otp", { baseUrl: api.baseUrl });
       const res = await api.sendRegistrationOtp({
-        username,
-        email,
+        username: username.trim(),
+        email: email.trim(),
         password,
         confirm_password: confirmPassword,
-        display_name: displayName || username,
+        display_name: displayName.trim() || username.trim(),
       });
+      console.info("[ORBIT:AUTH] Response received: register/send-otp");
       setResendCooldown(res.resend_cooldown_seconds ?? 60);
       setInfo(
         res.dev_otp
@@ -90,7 +138,9 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
       );
       setMode("otp");
     } catch (err: any) {
-      setError(err.message || "Failed to send verification code.");
+      const msg = parseApiError(err, "Failed to send verification code.");
+      console.warn("[ORBIT:AUTH] Authentication failed (send-otp):", msg);
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -98,20 +148,35 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    console.info("[ORBIT:AUTH] REGISTER_BUTTON_CLICKED (verify OTP)");
     setError("");
     setInfo("");
+    if (otp.trim().length !== 6) {
+      setError("Please enter the 6-digit verification code.");
+      return;
+    }
     setBusy(true);
     try {
-      const res = await api.verifyRegistrationOtp({ email, otp });
+      console.info("[ORBIT:AUTH] Request started: register/verify-otp");
+      const res = await api.verifyRegistrationOtp({ email: email.trim(), otp: otp.trim() });
+      console.info("[ORBIT:AUTH] Response received: register/verify-otp", { hasToken: Boolean(res.access_token) });
+      if (!res?.access_token) {
+        throw new Error("Verification did not return a valid session token.");
+      }
       setInfo(res.message || "Email verified successfully. Your Orbit account is ready.");
       setStoredSession({
         token: res.access_token,
         role: "user",
-        display_name: res.display_name || username,
+        display_name: res.display_name || username.trim(),
       });
+      console.info("[ORBIT:AUTH] Authentication succeeded (register)");
+      console.info("[ORBIT:AUTH] Navigation started -> /");
       onAuthenticated();
+      router.push("/");
     } catch (err: any) {
-      setError(err.message || "Verification failed.");
+      const msg = parseApiError(err, "Verification failed.");
+      console.warn("[ORBIT:AUTH] Authentication failed (verify-otp):", msg);
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -150,7 +215,7 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
 
   const handleGuestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    console.info("[ORBIT:UI] GUEST_BUTTON_CLICKED");
+    console.info("[ORBIT:AUTH] GUEST_BUTTON_CLICKED");
     if (!guestName.trim()) {
       setError("Please enter your name to continue as Guest.");
       return;
@@ -158,15 +223,25 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
     setError("");
     setBusy(true);
     try {
+      console.info("[ORBIT:AUTH] Request started: guest login", { baseUrl: api.baseUrl });
       const res = await api.loginGuest(guestName.trim());
+      console.info("[ORBIT:AUTH] Response received: guest login", { hasToken: Boolean(res.access_token) });
+      if (!res?.access_token) {
+        throw new Error("Guest login did not return a valid session token.");
+      }
       setStoredSession({
         token: res.access_token,
         role: "guest",
         display_name: res.display_name,
       });
+      console.info("[ORBIT:AUTH] Authentication succeeded (guest)");
+      console.info("[ORBIT:AUTH] Navigation started -> /");
       onAuthenticated();
+      router.push("/");
     } catch (err: any) {
-      setError(err.message || "Guest entry failed.");
+      const msg = parseApiError(err, "Guest entry failed.");
+      console.warn("[ORBIT:AUTH] Authentication failed (guest):", msg);
+      setError(msg);
     } finally {
       setBusy(false);
     }
@@ -228,7 +303,7 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
         )}
 
         {mode === "login" && (
-          <form onSubmit={handleLoginSubmit} className="space-y-3">
+          <form onSubmit={handleLoginSubmit} noValidate className="space-y-3">
             {adminConfigured === false && (
               <div className="text-[11px] text-cyan-200/90 bg-cyan-950/40 border border-cyan-500/25 rounded p-2.5">
                 First-time setup: Create your Administrator credentials to activate ORBIT.
@@ -288,7 +363,7 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
         )}
 
         {mode === "register" && (
-          <form onSubmit={handleSendOtp} className="space-y-2.5">
+          <form onSubmit={handleSendOtp} noValidate className="space-y-2.5">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">Username</label>
               <input
@@ -450,7 +525,7 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
         )}
 
         {mode === "guest" && (
-          <form onSubmit={handleGuestSubmit} className="space-y-3">
+          <form onSubmit={handleGuestSubmit} noValidate className="space-y-3">
             <div className="text-[11px] text-slate-300 bg-slate-900/70 border border-slate-700 rounded p-2.5">
               Guest Mode provides read-only access to watched movies, series, TV shows, watching time, and public analytics. No password required.
             </div>

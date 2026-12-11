@@ -61,7 +61,7 @@ class CommandRouterService:
 
     EXIT_PATTERNS = (
         r"^(?:exit|quit|leave)(?:\s+(?:orbit|voice\s+assistant|assistant|now|please))?$",
-        r"^(?:stop\s+orbit|close\s+(?:voice\s+)?assistant|close\s+orbit|end\s+conversation|end\s+session|turn\s+off\s+orbit|shut\s+down\s+orbit)$",
+        r"^(?:stop\s+orbit|stop\s+everything|cancel\s+everything|close\s+(?:voice\s+)?assistant|close\s+orbit|end\s+conversation|end\s+session|turn\s+off\s+orbit|shut\s+down\s+orbit)$",
         r"^(?:stop)$",
         r"^(?:bas|band\s+karo|bas\s+band\s+karo)$",
     )

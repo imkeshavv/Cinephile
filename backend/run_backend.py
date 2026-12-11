@@ -110,7 +110,7 @@ def _preflight_socket_check(host: str, port: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Start ORBIT FastAPI backend.")
-    parser.add_argument("--host", default=os.getenv("ORBIT_HOST", "127.0.0.1"))
+    parser.add_argument("--host", default=os.getenv("ORBIT_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.getenv("ORBIT_PORT", "8000")))
     parser.add_argument("--reload", action="store_true", help="Enable Uvicorn auto-reload")
     args = parser.parse_args()
