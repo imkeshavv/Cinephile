@@ -42,21 +42,23 @@ const SECONDARY_NAV = [
   { href: "/lists", label: "Lists", icon: List, guestAllowed: false },
   { href: "/calendar", label: "Calendar", icon: Calendar, guestAllowed: false },
   { href: "/dna", label: "Cinema DNA", icon: Dna, guestAllowed: true },
-  { href: "/agent", label: "ORBIT AI", icon: Bot, guestAllowed: false },
+  { href: "/agent", label: "ORBIT AI", icon: Bot, guestAllowed: false, requiresAi: true },
   { href: "/subscription", label: "Subscription", icon: Sparkles, guestAllowed: false },
   { href: "/admin", label: "Admin Users", icon: Settings, guestAllowed: false, adminOnly: true },
   { href: "/reports", label: "Reports", icon: FileText, guestAllowed: false },
-  { href: "/settings", label: "Settings", icon: Settings, guestAllowed: false }
+  { href: "/settings", label: "Settings", icon: Settings, guestAllowed: false, adminOnly: true }
 ];
 
 export function Sidebar({
   onNavigate,
-  role = "admin",
-  displayName = "Boss"
+  role = "user",
+  displayName = "User",
+  hasOrbitAccess = false,
 }: {
   onNavigate?: () => void;
   role?: "admin" | "user" | "guest";
   displayName?: string;
+  hasOrbitAccess?: boolean;
 }) {
   const pathname = usePathname();
   const isGuest = role === "guest";
@@ -70,9 +72,10 @@ export function Sidebar({
     onNavigate?.();
   };
 
-  const renderItem = (item: { href: string; label: string; icon: any; guestAllowed: boolean; adminOnly?: boolean }) => {
+  const renderItem = (item: { href: string; label: string; icon: any; guestAllowed: boolean; adminOnly?: boolean; requiresAi?: boolean }) => {
     if (isGuest && !item.guestAllowed) return null;
     if (item.adminOnly && role !== "admin") return null;
+    if (item.requiresAi && !hasOrbitAccess) return null;
     const baseHref = item.href.split("?")[0];
     const active = baseHref === "/" ? pathname === "/" : pathname.startsWith(baseHref);
     const Icon = item.icon;
@@ -106,10 +109,14 @@ export function Sidebar({
           className={`text-[10px] px-1.5 py-0.5 rounded border ${
             isGuest
               ? "bg-blue-500/15 text-blue-300 border-blue-400/30"
-              : "bg-cyan-500/15 text-cyan-300 border-cyan-400/30"
+              : role === "admin"
+              ? "bg-cyan-500/15 text-cyan-300 border-cyan-400/30"
+              : hasOrbitAccess
+              ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+              : "bg-slate-700/40 text-slate-300 border-slate-500/30"
           }`}
         >
-          {isGuest ? "GUEST" : "ADMIN"}
+          {isGuest ? "GUEST" : role === "admin" ? "ADMIN" : hasOrbitAccess ? "PRO" : "FREE"}
         </span>
       </div>
 

@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from "react";
 import { Bot, Check, Mic, MicOff, Send, ShieldAlert, Volume2, X } from "lucide-react";
 import { api } from "@/lib/api";
+import { speakOrbit, stopOrbitSpeech } from "@/lib/voiceConfig";
 import { ActionButton } from "./ActionButton";
 
 const SUGGESTED_COMMANDS = [
@@ -47,8 +48,8 @@ export function AIChatPanel() {
           confirmationToken: res.requires_confirmation ? res.confirmation_token : null
         }
       ]);
-      if (speakReplies && typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.speak(new SpeechSynthesisUtterance(res.voice_speech_text || res.reply));
+      if (speakReplies) {
+        speakOrbit(res.voice_speech_text || res.reply);
       }
     } catch (err: any) {
       setMessages((prev) => [...prev, { role: "assistant", content: `Error: ${err.message}` }]);
@@ -106,7 +107,10 @@ export function AIChatPanel() {
           </span>
         </div>
         <button
-          onClick={() => setSpeakReplies((v) => !v)}
+          onClick={() => {
+            if (speakReplies) stopOrbitSpeech();
+            setSpeakReplies((v) => !v);
+          }}
           className={`text-[11px] flex items-center gap-1 px-2 py-0.5 rounded border ${
             speakReplies
               ? "border-[#7c3aed] text-[#c4b5fd] bg-[#7c3aed]/20"

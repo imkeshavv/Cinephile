@@ -155,6 +155,7 @@ class AuthService:
             "display_name": display_name,
             "user_id": uid,
             "ai_access": ai_access,
+            "subscription_status": "active" if role == "admin" else (user.get("subscription_status") or "inactive"),
         }
 
     @staticmethod
@@ -250,18 +251,24 @@ class AuthService:
                 (em, uname, dname, pw_hash, otp_hash, expires_iso, now_iso),
             )
 
-        self._send_verification_email(em, otp_code)
+        try:
+            self._send_verification_email(em, otp_code)
+        except Exception:
+            with self.db.transaction() as conn:
+                self.db.execute(
+                    conn,
+                    "UPDATE email_otp_verifications SET used_at = ? WHERE LOWER(email) = ? AND used_at IS NULL",
+                    (datetime.now(timezone.utc).isoformat(), em),
+                )
+            raise
         self.log_audit(None, "anonymous", uname, "registration_otp_sent", ip_address=ip_address)
-        out: dict[str, Any] = {
+        return {
             "sent": True,
             "email": em,
             "expires_in_seconds": 300,
             "resend_cooldown_seconds": 60,
             "message": f"A 6-digit verification code has been sent to {em}.",
         }
-        if self.settings.environment != "production" and not os.getenv("SMTP_HOST") and not os.getenv("RESEND_API_KEY"):
-            out["dev_otp"] = otp_code
-        return out
 
     def verify_registration_otp(self, email: str, otp: str, ip_address: str | None = None) -> dict[str, Any]:
         """Verify 6-digit OTP, activate new normal user account, and issue JWT."""
@@ -326,55 +333,218 @@ class AuthService:
             "message": "Email verified successfully. Your Orbit account is ready.",
         }
 
-    @staticmethod
-    def _send_verification_email(to_email: str, otp_code: str) -> None:
-        subject = "Verify your Orbit account"
+    def send_login_otp(self, email: str, ip_address: str | None = None) -> dict[str, Any]:
+        """Send a 6-digit login verification code to an existing active user's email."""
+        em = email.strip().lower()
+        if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
+            raise ValueError("Please enter a valid email address.")
+
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        expires_iso = (now + timedelta(minutes=5)).isoformat()
+        otp_code = f"{secrets.randbelow(900000) + 100000}"
+        otp_hash = hashlib.sha256(otp_code.encode("utf-8")).hexdigest()
+        should_send = False
+        user_id: int | None = None
+
+        with self.db.transaction() as conn:
+            prev = self.db.fetchone(
+                conn,
+                "SELECT id, last_sent_at FROM login_otp_verifications WHERE LOWER(email) = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1",
+                (em,),
+            )
+            if prev and prev.get("last_sent_at"):
+                last_dt = datetime.fromisoformat(prev["last_sent_at"].replace("Z", "+00:00"))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                elapsed = (now - last_dt).total_seconds()
+                if elapsed < 60:
+                    wait_s = int(60 - elapsed) + 1
+                    raise ValueError(f"Please wait {wait_s}s before requesting a new verification code.")
+
+            user = self.db.fetchone(
+                conn,
+                "SELECT id, username, is_active FROM users WHERE LOWER(COALESCE(email,'')) = ?",
+                (em,),
+            )
+            if user and user.get("is_active"):
+                user_id = int(user["id"])
+                should_send = True
+                self.db.execute(
+                    conn,
+                    "UPDATE login_otp_verifications SET used_at = ? WHERE LOWER(email) = ? AND used_at IS NULL",
+                    (now_iso, em),
+                )
+                self.db.execute(
+                    conn,
+                    "INSERT INTO login_otp_verifications (email, user_id, otp_hash, attempts, max_attempts, expires_at, last_sent_at) "
+                    "VALUES (?, ?, ?, 0, 5, ?, ?)",
+                    (em, user_id, otp_hash, expires_iso, now_iso),
+                )
+
+        if should_send:
+            try:
+                self._send_verification_email(em, otp_code)
+            except Exception:
+                with self.db.transaction() as conn:
+                    self.db.execute(
+                        conn,
+                        "UPDATE login_otp_verifications SET used_at = ? WHERE LOWER(email) = ? AND used_at IS NULL",
+                        (datetime.now(timezone.utc).isoformat(), em),
+                    )
+                raise
+            self.log_audit(user_id, "anonymous", em, "login_otp_sent", ip_address=ip_address)
+
+        return {
+            "sent": True,
+            "email": em,
+            "expires_in_seconds": 300,
+            "resend_cooldown_seconds": 60,
+            "message": "If an account exists for that email, a 6-digit verification code has been sent.",
+        }
+
+    def verify_login_otp(self, email: str, otp: str, ip_address: str | None = None) -> dict[str, Any]:
+        """Verify 6-digit login OTP and authenticate the user with their DB role and subscription."""
+        em = email.strip().lower()
+        code = re.sub(r"\s+", "", otp.strip())
+        if not re.match(r"^\d{6}$", code):
+            raise PermissionError("Incorrect verification code. Please try again.")
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+
+        with self.db.transaction() as conn:
+            row = self.db.fetchone(
+                conn,
+                "SELECT * FROM login_otp_verifications WHERE LOWER(email) = ? AND used_at IS NULL ORDER BY id DESC LIMIT 1",
+                (em,),
+            )
+            if not row:
+                raise ValueError("Verification code expired or invalid. Request a new code.")
+            if int(row.get("attempts") or 0) >= int(row.get("max_attempts") or 5):
+                self.db.execute(conn, "UPDATE login_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
+                raise PermissionError("Too many incorrect attempts. Please request a new verification code.")
+            exp_dt = datetime.fromisoformat(row["expires_at"].replace("Z", "+00:00"))
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            if exp_dt <= now:
+                self.db.execute(conn, "UPDATE login_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
+                raise ValueError("Verification code expired. Request a new code.")
+            if not hmac.compare_digest(code_hash, row["otp_hash"]):
+                self.db.execute(
+                    conn,
+                    "UPDATE login_otp_verifications SET attempts = attempts + 1 WHERE id = ?",
+                    (row["id"],),
+                )
+                raise PermissionError("Incorrect verification code. Please try again.")
+
+            user = self.db.fetchone(
+                conn,
+                "SELECT id, username, display_name, email, role, is_active, subscription_status, subscription_expires_at "
+                "FROM users WHERE id = ?",
+                (row["user_id"],),
+            )
+            if not user or not user.get("is_active"):
+                raise PermissionError("Account is disabled or unavailable.")
+
+            self.db.execute(conn, "UPDATE login_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
+            uid = int(user["id"])
+            role = user.get("role") or "user"
+            display_name = user["display_name"] or user["username"]
+            sub_status = user.get("subscription_status") or "inactive"
+            ai_access = self._compute_ai_access(role, sub_status, user.get("subscription_expires_at"))
+
+        token = self._issue_token({"sub": str(uid), "role": role, "display_name": display_name})
+        self.log_audit(uid, role, display_name, "login_otp_success", ip_address=ip_address)
+        return {
+            "access_token": token,
+            "token_type": "bearer",
+            "role": role,
+            "display_name": display_name,
+            "user_id": uid,
+            "ai_access": ai_access,
+            "subscription_status": "active" if role == "admin" else sub_status,
+        }
+
+    def _send_verification_email(self, to_email: str, otp_code: str) -> None:
+        subject = "Cine2 – Your Login Verification Code"
         body = (
-            "Hello,\n\n"
-            "Welcome to Orbit!\n\n"
-            "Your email verification code is:\n\n"
-            f"{otp_code}\n\n"
+            f"Your Cine2 verification code is: {otp_code}\n\n"
             "This code expires in 5 minutes.\n\n"
-            "If you did not request this verification, you can ignore this email.\n\n"
-            "Regards,\nOrbit Team\n"
+            "If you did not request this code, please ignore this email.\n"
         )
         resend_key = os.getenv("RESEND_API_KEY", "").strip()
         if resend_key:
             try:
                 import httpx
-                httpx.post(
+                resp = httpx.post(
                     "https://api.resend.com/emails",
                     headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
                     json={
-                        "from": os.getenv("RESEND_FROM", "Orbit <onboarding@resend.dev>"),
+                        "from": os.getenv("RESEND_FROM", "Cine2 <onboarding@resend.dev>"),
                         "to": [to_email],
                         "subject": subject,
                         "text": body,
                     },
                     timeout=10.0,
                 )
+                if resp.status_code >= 300:
+                    logger.error("[ORBIT:EMAIL] Resend API failed status=%s", resp.status_code)
+                    raise RuntimeError("Email delivery failed via email provider.")
                 return
-            except Exception:
-                pass
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                logger.error("[ORBIT:EMAIL] Resend API error: %s", exc)
+                raise RuntimeError("Email delivery failed. Please try again later.") from exc
+
         host = os.getenv("SMTP_HOST", "").strip()
-        if not host:
+        if host:
+            port = int(os.getenv("SMTP_PORT", "587"))
+            smtp_user = os.getenv("SMTP_USER", "").strip()
+            smtp_pass = os.getenv("SMTP_PASS", "").strip()
+            if "gmail.com" in host.lower() and (not smtp_user or not smtp_pass):
+                logger.error("[ORBIT:EMAIL] Gmail SMTP_HOST is set but SMTP_USER or SMTP_PASS is missing.")
+                raise RuntimeError(
+                    "Gmail SMTP requires SMTP_USER and SMTP_PASS (16-character Gmail App Password) in .env."
+                )
+            sender = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@cine2.local"
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = sender
+            msg["To"] = to_email
+            msg.set_content(body)
+            try:
+                if port == 465:
+                    with smtplib.SMTP_SSL(host, port, timeout=12) as s:
+                        if smtp_user and smtp_pass:
+                            s.login(smtp_user, smtp_pass)
+                        s.send_message(msg)
+                else:
+                    with smtplib.SMTP(host, port, timeout=12) as s:
+                        s.ehlo()
+                        s.starttls()
+                        s.ehlo()
+                        if smtp_user and smtp_pass:
+                            s.login(smtp_user, smtp_pass)
+                        s.send_message(msg)
+                logger.info("[ORBIT:EMAIL] Verification email delivered via SMTP host=%s", host)
+                return
+            except smtplib.SMTPAuthenticationError as exc:
+                logger.error("[ORBIT:EMAIL] SMTP authentication failed for user=%s: %s", smtp_user, exc)
+                raise RuntimeError(
+                    "SMTP authentication failed. For Gmail, use your Gmail address in SMTP_USER and a 16-character Gmail App Password in SMTP_PASS."
+                ) from exc
+            except Exception as exc:
+                logger.error("[ORBIT:EMAIL] SMTP delivery error host=%s port=%s: %s", host, port, exc)
+                raise RuntimeError("Failed to deliver verification email via SMTP. Check SMTP host, port, and credentials.") from exc
+
+        if self.settings.environment == "test":
             return
-        port = int(os.getenv("SMTP_PORT", "587"))
-        smtp_user = os.getenv("SMTP_USER", "").strip()
-        smtp_pass = os.getenv("SMTP_PASS", "").strip()
-        msg = EmailMessage()
-        msg["Subject"] = subject
-        msg["From"] = os.getenv("SMTP_FROM", smtp_user or "noreply@orbit.local")
-        msg["To"] = to_email
-        msg.set_content(body)
-        try:
-            with smtplib.SMTP(host, port, timeout=10) as s:
-                s.starttls()
-                if smtp_user and smtp_pass:
-                    s.login(smtp_user, smtp_pass)
-                s.send_message(msg)
-        except Exception:
-            pass
+        logger.error("[ORBIT:EMAIL] No SMTP_HOST or RESEND_API_KEY configured.")
+        raise RuntimeError(
+            "Email service is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS (Gmail App Password) or RESEND_API_KEY."
+        )
 
     def request_password_reset(self, email: str, reset_base_url: str = "http://localhost:3000/login") -> dict[str, Any]:
         em = email.strip().lower()
@@ -458,19 +628,25 @@ class AuthService:
 
     def get_subscription_info(self, user_id: int, role: str) -> dict[str, Any]:
         price = float(os.getenv("ORBIT_MONTHLY_PRICE_USD", "4.99"))
+        payment_configured = bool(os.getenv("STRIPE_SECRET_KEY", "").strip())
         if role == "admin":
             return {
                 "plan": "admin_unlimited",
                 "status": "active",
                 "ai_access": True,
                 "monthly_price_usd": price,
+                "start_date": None,
                 "expires_at": None,
+                "payment_status": "admin_free",
+                "payment_reference": None,
+                "payment_configured": payment_configured,
                 "is_admin": True,
             }
         with self.db.transaction() as conn:
             u = self.db.fetchone(
                 conn,
-                "SELECT subscription_status, subscription_plan, subscription_expires_at, subscription_cancelled_at FROM users WHERE id = ?",
+                "SELECT subscription_status, subscription_plan, subscription_start_at, subscription_expires_at, "
+                "subscription_cancelled_at, payment_status, payment_reference FROM users WHERE id = ?",
                 (user_id,),
             )
             if not u:
@@ -485,24 +661,138 @@ class AuthService:
                 "status": status,
                 "ai_access": ai_ok,
                 "monthly_price_usd": price,
+                "start_date": u.get("subscription_start_at"),
                 "expires_at": u.get("subscription_expires_at"),
                 "cancelled_at": u.get("subscription_cancelled_at"),
+                "payment_status": u.get("payment_status") or "unpaid",
+                "payment_reference": u.get("payment_reference"),
+                "payment_configured": payment_configured,
                 "is_admin": False,
             }
+
+    def activate_paid_subscription(
+        self,
+        user_id: int,
+        payment_reference: str,
+        payment_status: str = "paid",
+        plan: str = "orbit_ai_monthly",
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
+        expires = (now + timedelta(days=30)).isoformat()
+        with self.db.transaction() as conn:
+            user = self.db.fetchone(conn, "SELECT id, role FROM users WHERE id = ?", (user_id,))
+            if not user:
+                raise ValueError("User not found.")
+            role = user.get("role") or "user"
+            self.db.execute(
+                conn,
+                "UPDATE users SET subscription_status = 'active', subscription_plan = ?, "
+                "subscription_start_at = ?, subscription_expires_at = ?, subscription_cancelled_at = NULL, "
+                "payment_status = ?, payment_reference = ?, updated_at = datetime('now') WHERE id = ?",
+                (plan, now_iso, expires, payment_status, payment_reference, user_id),
+            )
+        self.log_audit(user_id, role, str(user_id), "subscription_activated", details={"payment_reference": payment_reference})
+        return self.get_subscription_info(user_id, role)
+
+    def create_stripe_checkout(self, user_id: int, role: str, success_url: str, cancel_url: str) -> dict[str, Any]:
+        if role == "admin":
+            return {"already_active": True, "subscription": self.get_subscription_info(user_id, role)}
+        stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
+        if not stripe_key:
+            raise RuntimeError(
+                "Payment provider is not configured. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET in .env."
+            )
+        price_cents = int(round(float(os.getenv("ORBIT_MONTHLY_PRICE_USD", "4.99")) * 100))
+        import httpx
+        form = {
+            "mode": "subscription",
+            "success_url": success_url,
+            "cancel_url": cancel_url,
+            "client_reference_id": str(user_id),
+            "metadata[user_id]": str(user_id),
+            "line_items[0][price_data][currency]": "usd",
+            "line_items[0][price_data][unit_amount]": str(price_cents),
+            "line_items[0][price_data][recurring][interval]": "month",
+            "line_items[0][price_data][product_data][name]": "Cine2 ORBIT AI Monthly",
+            "line_items[0][quantity]": "1",
+        }
+        resp = httpx.post(
+            "https://api.stripe.com/v1/checkout/sessions",
+            headers={"Authorization": f"Bearer {stripe_key}"},
+            data=form,
+            timeout=15.0,
+        )
+        if resp.status_code >= 300:
+            logger.error("[ORBIT:PAY] Stripe checkout creation failed status=%s", resp.status_code)
+            raise RuntimeError("Could not initialize payment checkout session.")
+        data = resp.json()
+        return {"checkout_url": data.get("url"), "session_id": data.get("id")}
+
+    def verify_stripe_checkout(self, user_id: int, role: str, session_id: str) -> dict[str, Any]:
+        if role == "admin":
+            return self.get_subscription_info(user_id, role)
+        stripe_key = os.getenv("STRIPE_SECRET_KEY", "").strip()
+        if not stripe_key:
+            raise RuntimeError("Payment provider is not configured (STRIPE_SECRET_KEY missing).")
+        import httpx
+        resp = httpx.get(
+            f"https://api.stripe.com/v1/checkout/sessions/{session_id}",
+            headers={"Authorization": f"Bearer {stripe_key}"},
+            timeout=15.0,
+        )
+        if resp.status_code >= 300:
+            raise ValueError("Invalid or unknown payment session.")
+        sess = resp.json()
+        ref_uid = str(sess.get("client_reference_id") or (sess.get("metadata") or {}).get("user_id") or "")
+        if ref_uid != str(user_id):
+            raise PermissionError("Payment session does not belong to the authenticated user.")
+        if sess.get("payment_status") != "paid":
+            raise PermissionError("Payment has not been completed.")
+        return self.activate_paid_subscription(user_id, payment_reference=session_id, payment_status="paid")
+
+    def handle_stripe_webhook(self, payload_bytes: bytes, sig_header: str) -> dict[str, Any]:
+        wh_secret = os.getenv("STRIPE_WEBHOOK_SECRET", "").strip()
+        if not wh_secret:
+            raise RuntimeError("Stripe webhook secret is not configured (STRIPE_WEBHOOK_SECRET).")
+        parts = {}
+        for item in (sig_header or "").split(","):
+            if "=" in item:
+                k, v = item.split("=", 1)
+                parts.setdefault(k.strip(), []).append(v.strip())
+        ts_list = parts.get("t", [])
+        v1_list = parts.get("v1", [])
+        if not ts_list or not v1_list:
+            raise PermissionError("Missing Stripe signature header.")
+        ts = ts_list[0]
+        if abs(int(datetime.now(timezone.utc).timestamp()) - int(ts)) > 300:
+            raise PermissionError("Stripe webhook timestamp outside tolerance.")
+        signed_payload = f"{ts}.".encode("utf-8") + payload_bytes
+        expected = hmac.new(wh_secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+        if not any(hmac.compare_digest(expected, sig) for sig in v1_list):
+            raise PermissionError("Invalid Stripe webhook signature.")
+
+        event = json.loads(payload_bytes.decode("utf-8"))
+        ev_type = event.get("type", "")
+        obj = (event.get("data") or {}).get("object") or {}
+        if ev_type == "checkout.session.completed" and obj.get("payment_status") == "paid":
+            uid_str = str(obj.get("client_reference_id") or (obj.get("metadata") or {}).get("user_id") or "")
+            if uid_str.isdigit():
+                self.activate_paid_subscription(
+                    int(uid_str),
+                    payment_reference=str(obj.get("id") or "stripe_webhook"),
+                    payment_status="paid",
+                )
+        return {"received": True, "type": ev_type}
 
     def subscribe_monthly(self, user_id: int, role: str) -> dict[str, Any]:
         if role == "admin":
             return self.get_subscription_info(user_id, role)
-        expires = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
-        with self.db.transaction() as conn:
-            self.db.execute(
-                conn,
-                "UPDATE users SET subscription_status = 'active', subscription_plan = 'orbit_ai_monthly', "
-                "subscription_expires_at = ?, subscription_cancelled_at = NULL, updated_at = datetime('now') WHERE id = ?",
-                (expires, user_id),
+        if self.settings.environment != "test":
+            raise RuntimeError(
+                "Payment verification required. Use Stripe Checkout (/api/subscription/checkout) with STRIPE_SECRET_KEY."
             )
-        self.log_audit(user_id, role, str(user_id), "subscription_activated")
-        return self.get_subscription_info(user_id, role)
+        return self.activate_paid_subscription(user_id, payment_reference="test_sub", payment_status="test_paid")
 
     def cancel_subscription(self, user_id: int, role: str) -> dict[str, Any]:
         if role == "admin":

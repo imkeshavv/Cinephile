@@ -96,7 +96,37 @@ class LibraryManager:
             payload.get("external_ids"),
         )
         if existing:
-            return {"created": False, "duplicate": True, "title": self.get_title_detail(existing["id"], user_id)}
+            with self.db.transaction() as conn:
+                uid = user_id or self.db.get_default_user_id(conn)
+                existing_li = self.db.fetchone(
+                    conn,
+                    "SELECT id FROM library_items WHERE user_id = ? AND title_id = ?",
+                    (uid, existing["id"]),
+                )
+                if existing_li:
+                    return {
+                        "created": False,
+                        "duplicate": True,
+                        "title": self.get_title_detail(existing["id"], uid),
+                    }
+                status = payload.get("status", "plan_to_watch")
+                in_watchlist = 1 if (payload.get("in_watchlist") or status == "watchlist") else 0
+                in_pending = 1 if (payload.get("in_pending") or status == "pending") else 0
+                self.db.execute(
+                    conn,
+                    "INSERT INTO library_items (user_id, title_id, status, is_favorite, in_watchlist, in_pending, custom_notes) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        uid,
+                        existing["id"],
+                        status,
+                        1 if payload.get("is_favorite") else 0,
+                        in_watchlist,
+                        in_pending,
+                        payload.get("custom_notes"),
+                    ),
+                )
+            return {"created": True, "duplicate": False, "title": self.get_title_detail(existing["id"], user_id)}
 
         base_slug = slugify(payload["title"], payload.get("release_year"))
         with self.db.transaction() as conn:
@@ -232,6 +262,11 @@ class LibraryManager:
             current = self.db.fetchone(conn, "SELECT * FROM titles WHERE id = ?", (title_id,))
             if not current:
                 raise ValueError(f"Title {title_id} not found")
+            li_own = self.db.fetchone(
+                conn, "SELECT id FROM library_items WHERE user_id = ? AND title_id = ?", (uid, title_id)
+            )
+            if not li_own:
+                raise ValueError(f"Title {title_id} not found in your library")
 
             mark_manual = bool(updates.get("mark_manual_override", True))
             title_cols = {
@@ -314,11 +349,23 @@ class LibraryManager:
             row = self.db.fetchone(conn, "SELECT * FROM titles WHERE id = ?", (title_id,))
             if not row:
                 raise ValueError(f"Title {title_id} not found")
+            manual = json_loads_safe(row.get("manual_overrides_json"), {})
+            is_stub_date = (
+                bool(row.get("release_date"))
+                and str(row.get("release_date")).endswith("-01-01")
+                and not row.get("poster_url")
+                and not row.get("official_runtime_minutes")
+                and "release_date" not in manual
+            )
+            new_release_date = data.get("release_date") if (is_stub_date and data.get("release_date")) else (row.get("release_date") or data.get("release_date"))
+            langs = data.get("languages") or []
+            existing_langs = json_loads_safe(row.get("languages_json"), [])
+            new_langs_json = row.get("languages_json") if existing_langs else (json.dumps(langs) if langs else row.get("languages_json"))
             self.db.execute(
                 conn,
                 """
                 UPDATE titles SET
-                    release_date = COALESCE(release_date, ?),
+                    release_date = ?,
                     release_year = COALESCE(release_year, ?),
                     finale_date = COALESCE(finale_date, ?),
                     series_status = COALESCE(series_status, ?),
@@ -326,12 +373,14 @@ class LibraryManager:
                     overview = COALESCE(overview, ?),
                     poster_url = COALESCE(poster_url, ?),
                     backdrop_url = COALESCE(backdrop_url, ?),
+                    original_language = COALESCE(original_language, ?),
+                    languages_json = COALESCE(?, languages_json),
                     external_rating = COALESCE(external_rating, ?),
                     updated_at = datetime('now')
                 WHERE id = ?
                 """,
                 (
-                    data.get("release_date"),
+                    new_release_date,
                     data.get("release_year"),
                     data.get("finale_date"),
                     data.get("series_status"),
@@ -339,6 +388,8 @@ class LibraryManager:
                     data.get("overview"),
                     data.get("poster_url"),
                     data.get("backdrop_url"),
+                    data.get("original_language"),
+                    new_langs_json,
                     data.get("external_rating"),
                     title_id,
                 ),
@@ -469,6 +520,11 @@ class LibraryManager:
     ) -> dict[str, Any]:
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
+            li_own = self.db.fetchone(
+                conn, "SELECT id FROM library_items WHERE user_id = ? AND title_id = ?", (uid, title_id)
+            )
+            if not li_own:
+                raise ValueError(f"Title {title_id} not found in your library")
             self.db.execute(
                 conn,
                 """
@@ -590,7 +646,9 @@ class LibraryManager:
 
         return {"total": total, "page": page, "page_size": page_size, "items": items}
 
-    def get_title_detail(self, title_id: int, user_id: int | None = None) -> dict[str, Any]:
+    def get_title_detail(
+        self, title_id: int, user_id: int | None = None, require_ownership: bool = False
+    ) -> dict[str, Any]:
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
             title = self.db.fetchone(conn, "SELECT * FROM titles WHERE id = ?", (title_id,))
@@ -600,6 +658,8 @@ class LibraryManager:
             li = self.db.fetchone(
                 conn, "SELECT * FROM library_items WHERE user_id = ? AND title_id = ?", (uid, title_id)
             )
+            if require_ownership and not li:
+                raise ValueError(f"Title {title_id} not found in your library")
             rr = self.db.fetchone(
                 conn, "SELECT * FROM ratings_reviews WHERE user_id = ? AND title_id = ?", (uid, title_id)
             )
@@ -665,6 +725,26 @@ class LibraryManager:
         last_watched = max((e["completed_at"] or e["started_at"] for e in completed_title_events), default=None)
         title_rewatch_count = max(0, len(completed_title_events) - 1)
 
+        langs = json_loads_safe(title["languages_json"], [])
+        has_real_release = bool(title["release_date"]) and not (
+            str(title["release_date"]).endswith("-01-01")
+            and not title["official_runtime_minutes"]
+            and not title["poster_url"]
+        )
+        has_runtime = bool(title["official_runtime_minutes"]) or (title["media_type"] != "movie" and len(seasons) > 0)
+        completeness_checks = [
+            has_real_release,
+            has_runtime,
+            bool(title["poster_url"]),
+            bool(title["original_language"] or langs),
+            bool(title["overview"]),
+            bool(ext_ids),
+        ]
+        metadata_completeness = round(sum(1 for ok in completeness_checks if ok) / len(completeness_checks), 2)
+        raw_conf = float(title["source_confidence"] if title["source_confidence"] is not None else metadata_completeness)
+        effective_confidence = round(min(raw_conf, metadata_completeness), 2) if metadata_completeness < 1.0 else round(raw_conf, 2)
+        metadata_source = provenance[0]["provider"] if provenance else ("external_id" if ext_ids else "local_stub")
+
         return {
             "id": title["id"],
             "media_type": title["media_type"],
@@ -681,7 +761,7 @@ class LibraryManager:
             "poster_url": title["poster_url"],
             "backdrop_url": title["backdrop_url"],
             "original_language": title["original_language"],
-            "languages": json_loads_safe(title["languages_json"], []),
+            "languages": langs,
             "countries": json_loads_safe(title["countries_json"], []),
             "production_companies": json_loads_safe(title["production_companies_json"], []),
             "budget": title["budget"],
@@ -690,7 +770,10 @@ class LibraryManager:
             "themes": json_loads_safe(title["themes_json"], []),
             "storytelling_tags": json_loads_safe(title["storytelling_tags_json"], []),
             "external_rating": title["external_rating"],
-            "source_confidence": title["source_confidence"],
+            "source_confidence": effective_confidence,
+            "metadata_completeness": metadata_completeness,
+            "metadata_source": metadata_source,
+            "metadata_last_updated": title.get("updated_at"),
             "manual_overrides": json_loads_safe(title["manual_overrides_json"], {}),
             "last_explicit_refresh_at": title["last_explicit_refresh_at"],
             "status": li["status"] if li else "untracked",
@@ -762,8 +845,12 @@ class LibraryManager:
                 lst["item_count"] = len(items)
         return lists
 
-    def add_title_to_list(self, list_id: int, title_id: int) -> dict[str, Any]:
+    def add_title_to_list(self, list_id: int, title_id: int, user_id: int | None = None) -> dict[str, Any]:
         with self.db.transaction() as conn:
+            uid = user_id or self.db.get_default_user_id(conn)
+            lst = self.db.fetchone(conn, "SELECT id FROM custom_lists WHERE id = ? AND user_id = ?", (list_id, uid))
+            if not lst:
+                raise ValueError("Custom list not found")
             self.db.execute(
                 conn,
                 "INSERT OR IGNORE INTO custom_list_items (list_id, title_id) VALUES (?, ?)",

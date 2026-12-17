@@ -53,6 +53,14 @@ export default function MovieDetailPage({ idProp }: { idProp?: string }) {
       const res = await api.getTitle(String(id));
       setMovie(res);
       syncEditFields(res);
+      if ((!res.poster_url || !res.official_runtime_minutes) && res.id) {
+        api.refreshTitleMetadata(res.id).then((ref) => {
+          if (ref?.refreshed && ref?.title) {
+            setMovie(ref.title);
+            syncEditFields(ref.title);
+          }
+        }).catch(() => {});
+      }
     } catch (err: any) {
       setMovie(null);
       setNotFoundError(err?.message || "Movie not found.");
@@ -162,6 +170,13 @@ export default function MovieDetailPage({ idProp }: { idProp?: string }) {
           setEditOpen(true);
         }}
         onDelete={() => setDeleteOpen(true)}
+        onRefreshMetadata={async () => {
+          const ref = await api.refreshTitleMetadata(movie.id);
+          if (ref?.title) {
+            setMovie(ref.title);
+            syncEditFields(ref.title);
+          }
+        }}
         onTrackPartial={() => setPartialOpen(true)}
       />
 

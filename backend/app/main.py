@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
 
 logger = logging.getLogger("orbit.security")
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,6 +54,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.container = container
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        safe_errors = [
+            {
+                "field": ".".join(str(p) for p in err.get("loc", [])),
+                "type": err.get("type", "validation_error"),
+                "message": err.get("msg", "Invalid value"),
+            }
+            for err in exc.errors()
+        ]
+        logger.warning(
+            "[ORBIT:VALIDATION] 422 on %s %s: %s",
+            request.method,
+            request.url.path,
+            [(e["field"], e["type"]) for e in safe_errors],
+        )
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": safe_errors[0]["message"] if safe_errors else "Validation error",
+                "validation_errors": safe_errors,
+            },
+        )
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cfg.cors_origin_list,
@@ -97,6 +122,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 or path.startswith("/api/auth/reset-password")
                 or path.startswith("/api/auth/guest")
                 or path.startswith("/api/auth/setup-admin")
+                or path == "/api/subscription/webhook"
             ):
                 await self.inner_app(scope, receive, send)
                 return

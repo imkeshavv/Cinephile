@@ -203,6 +203,47 @@ class OrbitCriticalRepairTests(unittest.TestCase):
         self.assertEqual(WakeWordService.extract_after_wake("Orbit recommend a movie"), "recommend a movie")
         self.assertEqual(WakeWordService.extract_after_wake("Hey Orbit"), "")
 
+    def test_07_voice_command_422_and_schema_variants(self):
+        self._seed("Interstellar", "movie", 2014)
+        self._seed("Breaking Bad", "series", 2008)
+
+        # Valid payloads with text / command / transcript & optional fields
+        for payload in (
+            {"text": "How long is Interstellar?"},
+            {"command": "Mark Breaking Bad watched"},
+            {"transcript": "Exit", "confidence": 0.95, "language": "en"},
+        ):
+            resp = self.client.post("/api/voice/command", json=payload)
+            self.assertEqual(resp.status_code, 200, f"Unexpected status for {payload}: {resp.text}")
+
+        # Verify Breaking Bad status actually changed in DB
+        bb_id = self.container.library.list_library(search="Breaking Bad")["items"][0]["id"]
+        self.assertEqual(self.container.library.get_title_detail(bb_id)["status"], "watched")
+
+        # Empty / whitespace payloads return structured 422
+        r_empty = self.client.post("/api/voice/command", json={})
+        self.assertEqual(r_empty.status_code, 422)
+        self.assertIn("detail", r_empty.json())
+
+        r_ws = self.client.post("/api/voice/command", json={"text": "   "})
+        self.assertEqual(r_ws.status_code, 422)
+        self.assertIn("detail", r_ws.json())
+
+    def test_08_metadata_completeness_never_reports_100_on_stub(self):
+        created = self.client.post(
+            "/api/library/titles",
+            json={
+                "title": "Captain America: Civil War",
+                "media_type": "movie",
+                "release_date": "2016-01-01",
+                "release_year": 2016,
+                "source_confidence": 1.0,
+            },
+        ).json()["title"]
+        detail = self.client.get(f"/api/library/titles/{created['id']}").json()
+        self.assertLess(detail["metadata_completeness"], 0.5)
+        self.assertLess(detail["source_confidence"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

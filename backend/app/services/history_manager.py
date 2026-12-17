@@ -244,10 +244,13 @@ class HistoryManager:
             "rewatch_record": rewatch_record,
         }
 
-    def update_session(self, session_id: int, updates: dict[str, Any]) -> dict[str, Any]:
+    def update_session(self, session_id: int, updates: dict[str, Any], user_id: int | None = None) -> dict[str, Any]:
         """Edit an existing session. NEVER creates a rewatch or duplicates a viewing event."""
         with self.db.transaction() as conn:
-            sess = self.db.fetchone(conn, "SELECT * FROM watch_sessions WHERE id = ?", (session_id,))
+            uid = user_id or self.db.get_default_user_id(conn)
+            sess = self.db.fetchone(
+                conn, "SELECT * FROM watch_sessions WHERE id = ? AND user_id = ?", (session_id, uid)
+            )
             if not sess:
                 raise ValueError(f"Watch session {session_id} not found")
             for field in ("watched_at", "actual_minutes_watched", "notes", "is_partial"):

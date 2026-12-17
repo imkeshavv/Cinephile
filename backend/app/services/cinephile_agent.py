@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger("orbit.agent")
 
 from app.config import Settings
 from app.db.database import DatabaseManager, json_loads_safe
@@ -202,19 +205,22 @@ class CinephileAgent:
     ]
 
     ORBIT_SYSTEM_PROMPT = (
-        "You are ORBIT, a personal AI entertainment assistant inspired by Iron Man's JARVIS, "
-        "built for this movie, web-series, and TV management application. "
-        "Always address the administrator as 'Boss'. "
-        "Be intelligent, natural, conversational, concise, and helpful. "
-        "Answer general/casual questions (greetings, how are you, general knowledge, jokes, explanations) naturally and warmly. "
+        "You are ORBIT, the AI assistant for Cine2 (Cinephile OS), "
+        "a personal movie, web-series, TV, and anime library management application. "
+        "Address the user respectfully (e.g., 'Boss' for the administrator or by context). "
+        "Be accurate, concise, conversational, and helpful. "
         "Detect whether the user is speaking English, Hindi, or Hinglish, and reply naturally in the same language/style. "
+        "ACTUAL CINE2 FEATURES (do NOT invent features outside this list): "
+        "library management (movies, series, anime), episode & season progress tracking, watchlist & pending queues, "
+        "watching-time telemetry, rewatch history, Cinema DNA & recommendations, and PDF/Excel report exports. "
         "CRITICAL ANTI-HALLUCINATION RULES: "
-        "1) NEVER invent cast members, main leads, directors, release years, plot details, or user library records from memory. "
-        "For ANY factual question about a movie or series (main lead, cast, director, rating, plot, or whether it is in the library), "
-        "you MUST call lookup_title_info first. If lookup_title_info returns found=false, say 'No data found' — never guess. "
-        "2) For recommendations, you MUST call recommend_titles and ONLY suggest unwatched titles returned by the tool — "
-        "NEVER recommend titles the user has already watched. "
-        "3) Never pretend a database action succeeded without calling the tool. Every destructive action (delete_title) requires confirmation."
+        "1) NEVER invent or guess movies, actors, directors, ratings, release years, plot details, metadata, or library records. "
+        "For ANY factual question about a movie or series (main lead, cast, director, rating, plot, or library status), "
+        "you MUST call lookup_title_info or search_library first. If found=false or unavailable, clearly state you do not have that information. "
+        "2) For recommendations, you MUST call recommend_titles and ONLY suggest unwatched titles returned by the tool. "
+        "3) For watching time or library stats, you MUST call get_watching_statistics. "
+        "4) NEVER claim an action (add, update, delete, export, mark watched) succeeded unless the backend tool returned success. "
+        "Every destructive action (delete_title) requires explicit confirmation."
     )
 
     def __init__(
@@ -417,7 +423,11 @@ class CinephileAgent:
                     if av.startswith(base_cand):
                         return av
             return available[0]
-        except Exception:
+        except httpx.TimeoutException:
+            logger.warning("[ORBIT:LLM] Request timed out; falling back to grounded handler.")
+            return None
+        except Exception as exc:
+            logger.warning("[ORBIT:LLM] Error during LLM turn: %s", exc)
             return None
 
     def _lookup_title_info(self, query: str, user_id: int | None = None) -> dict[str, Any]:
@@ -672,22 +682,13 @@ class CinephileAgent:
                     resp = httpx.post(
                         f"{self.settings.resolved_ai_base_url}/chat/completions",
                         headers={"Authorization": f"Bearer {self.settings.active_ai_api_key}"},
-                        json={"model": self.settings.ai_model, "messages": messages, "tools": self.TOOL_DEFINITIONS, "temperature": 0.4},
+                        json={"model": self.settings.ai_model, "messages": messages, "tools": self.TOOL_DEFINITIONS, "temperature": 0.2},
                         timeout=20.0,
                     )
                     if resp.status_code != 200:
-                        # Retry once without tools in case provider/model rejects tool schema on a general question
-                        fallback_resp = httpx.post(
-                            f"{self.settings.resolved_ai_base_url}/chat/completions",
-                            headers={"Authorization": f"Bearer {self.settings.active_ai_api_key}"},
-                            json={"model": self.settings.ai_model, "messages": messages, "temperature": 0.5},
-                            timeout=20.0,
-                        )
-                        if fallback_resp.status_code != 200:
-                            return None
-                        msg = fallback_resp.json()["choices"][0]["message"]
-                    else:
-                        msg = resp.json()["choices"][0]["message"]
+                        logger.warning("[ORBIT:LLM] Provider returned status=%s; falling back to grounded handler.", resp.status_code)
+                        return None
+                    msg = resp.json()["choices"][0]["message"]
 
                 tool_calls = msg.get("tool_calls") or []
                 if not tool_calls:
@@ -728,7 +729,11 @@ class CinephileAgent:
                         "name": tname,
                         "content": json.dumps(tool_res),
                     })
-        except Exception:
+        except httpx.TimeoutException:
+            logger.warning("[ORBIT:LLM] Request timed out; falling back to grounded handler.")
+            return None
+        except Exception as exc:
+            logger.warning("[ORBIT:LLM] Error during LLM turn: %s", exc)
             return None
         return None
 
@@ -912,6 +917,101 @@ class CinephileAgent:
             {"route": route.to_dict()},
         )
 
+    def _handle_mark_status_route(
+        self,
+        route: Any,
+        conversation_id: int | None,
+        user_id: int | None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Deterministic Priority-5 MARK_WATCHED / MARK_UNWATCHED handler with strict DB verification."""
+        target_q = (route.entity_query or "").strip()
+        target_status = (route.metadata or {}).get("target_status", "watched")
+        if target_status == "unwatched":
+            target_status = "plan_to_watch"
+
+        if not target_q:
+            return (
+                "mark_status_clarify",
+                "Which movie or series do you want to update?",
+                {"success": False, "db_verified": False},
+            )
+
+        res = self.resolver.resolve_single_local(
+            target_q, media_type=route.media_type, user_id=user_id, library_only=True
+        )
+        if res["status"] == "not_found":
+            return (
+                "mark_status_not_found",
+                f"I couldn't find '{target_q}' in your library. Nothing was changed.",
+                {"action_type": route.intent, "success": False, "db_verified": False},
+            )
+        if res["status"] == "ambiguous":
+            cands = res.get("candidates", [])[:5]
+            names = ", ".join(f"{c['title']} ({c['media_type']})" for c in cands)
+            return (
+                "mark_status_ambiguous",
+                f"I found multiple matches for '{target_q}': {names}. Which one do you mean?",
+                {"action_type": route.intent, "success": False, "db_verified": False, "candidates": cands},
+            )
+
+        one = res["title"]
+        tid = int(one["id"])
+        tname = one["title"]
+        try:
+            updated = self.library.update_title(tid, {"status": target_status}, user_id=user_id)
+            with self.db.transaction() as conn:
+                uid = user_id or self.db.get_default_user_id(conn)
+                row = self.db.fetchone(
+                    conn,
+                    "SELECT status FROM library_items WHERE user_id = ? AND title_id = ?",
+                    (uid, tid),
+                )
+            verified = bool(row and row["status"] == target_status)
+            if not verified:
+                return (
+                    "mark_status_failed",
+                    f"Could not verify the status update for '{tname}' in the database.",
+                    {
+                        "action_type": route.intent,
+                        "target_record": {"title_id": tid, "title": tname},
+                        "success": False,
+                        "db_verified": False,
+                        "error_details": "Database verification mismatch.",
+                    },
+                )
+            self.permissions.log_action(
+                action_name="mark_watch_status",
+                parameters={"title_id": tid, "title": tname, "status": target_status},
+                affected_records=[{"title_id": tid, "title": tname, "status": target_status}],
+                sources=["local_database"],
+                result_summary=f"Verified status='{target_status}' for '{tname}'.",
+                conversation_id=conversation_id,
+                user_id=user_id,
+            )
+            return (
+                "mark_watch_status",
+                f"Marked '{tname}' as {target_status.replace('_', ' ')} in your library.",
+                {
+                    "action_type": route.intent,
+                    "target_record": {"title_id": tid, "title": tname, "media_type": one["media_type"]},
+                    "success": True,
+                    "db_verified": True,
+                    "updated_record": {"status": row["status"], "title": updated.get("title")},
+                },
+            )
+        except Exception as exc:
+            return (
+                "mark_status_failed",
+                f"Failed to update '{tname}': {exc}",
+                {
+                    "action_type": route.intent,
+                    "target_record": {"title_id": tid, "title": tname},
+                    "success": False,
+                    "db_verified": False,
+                    "error_details": str(exc),
+                },
+            )
+
     def handle_message(self, message: str, conversation_id: int | None = None, voice_input: bool = False, user_id: int | None = None) -> dict[str, Any]:
         """Parse intent via deterministic priority router, execute real Cinephile OS tools, enforce confirmation gates, and log actions."""
         text = message.strip()
@@ -1094,6 +1194,24 @@ class CinephileAgent:
                 "action_taken": action_taken,
                 "requires_confirmation": requires_confirmation,
                 "confirmation_token": confirmation_token,
+                "data": data,
+            }
+
+        # Priority 5: MARK WATCHED / UNWATCHED (deterministic with DB verification)
+        if route.intent in ("MARK_WATCHED", "MARK_UNWATCHED") and not (
+            self.orbit_conv is not None and self.orbit_conv.has_pending(conversation_id)
+        ):
+            action_taken, reply, data = self._handle_mark_status_route(
+                route, conversation_id=conversation_id, user_id=user_id
+            )
+            conv_id = self._save_conversation_turn(conversation_id, text, reply, user_id=user_id)
+            return {
+                "conversation_id": conv_id,
+                "reply": reply,
+                "voice_speech_text": reply,
+                "action_taken": action_taken,
+                "requires_confirmation": False,
+                "confirmation_token": None,
                 "data": data,
             }
 
@@ -1367,6 +1485,21 @@ class CinephileAgent:
                 conversation_id=conversation_id,
                 user_id=user_id,
             )
+
+        # 7b. Deterministic runtime lookup ("How long is Interstellar?")
+        elif route.intent == "SEARCH" and route.entity_query and re.search(r"\b(?:how\s+long|runtime)\b", low):
+            info = self._lookup_title_info(route.entity_query, user_id=user_id)
+            action_taken = "lookup_title_info"
+            data = info
+            if info.get("found"):
+                rt_min = info.get("official_runtime_minutes")
+                tname = info.get("title", route.entity_query)
+                if rt_min:
+                    reply = f"{tname} has a runtime of {rt_min} minutes."
+                else:
+                    reply = f"I found {tname}, but its official runtime is currently unknown."
+            else:
+                reply = f"I couldn't find verified runtime information for '{route.entity_query}'."
 
         # 8. Explicit check / update policy
         elif any(k in low for k in ("check for new seasons", "update ", "streaming in", "upcoming movies")):

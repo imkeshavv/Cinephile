@@ -10,23 +10,73 @@ export default function SubscriptionPage() {
 
   const load = async () => {
     try {
-      setSub(await api.getSubscription());
+      const data = await api.getSubscription();
+      setSub(data);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("orbit_ai_access", String(Boolean(data?.ai_access)));
+        localStorage.setItem("orbit_sub_status", data?.status || "inactive");
+        window.dispatchEvent(new Event("orbit:auth-changed"));
+      }
     } catch (e: any) {
       setError(e?.message || "Could not load subscription status.");
     }
   };
 
   useEffect(() => {
-    load();
+    if (typeof window !== "undefined") {
+      const sid = new URLSearchParams(window.location.search).get("session_id");
+      if (sid) {
+        setBusy(true);
+        api
+          .verifySubscriptionCheckout(sid)
+          .then((data) => {
+            setSub(data);
+            localStorage.setItem("orbit_ai_access", String(Boolean(data?.ai_access)));
+            localStorage.setItem("orbit_sub_status", data?.status || "active");
+            window.dispatchEvent(new Event("orbit:auth-changed"));
+          })
+          .catch((e: any) => setError(e?.message || "Could not verify payment session."))
+          .finally(() => setBusy(false));
+        return;
+      }
+    }
+    void load();
   }, []);
 
   const act = async (fn: () => Promise<any>) => {
     setBusy(true);
     setError("");
     try {
-      setSub(await fn());
+      const data = await fn();
+      setSub(data);
+      if (typeof window !== "undefined") {
+        localStorage.setItem("orbit_ai_access", String(Boolean(data?.ai_access)));
+        localStorage.setItem("orbit_sub_status", data?.status || "inactive");
+        window.dispatchEvent(new Event("orbit:auth-changed"));
+      }
     } catch (e: any) {
       setError(e?.message || "Subscription action failed.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const startCheckout = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      const origin = typeof window !== "undefined" ? window.location.origin : "http://localhost:3000";
+      const res = await api.createSubscriptionCheckout(
+        `${origin}/subscription?session_id={CHECKOUT_SESSION_ID}`,
+        `${origin}/subscription`
+      );
+      if (res?.checkout_url) {
+        window.location.href = res.checkout_url;
+      } else {
+        setError("Checkout URL was not returned by payment provider.");
+      }
+    } catch (e: any) {
+      setError(e?.message || "Could not start payment checkout.");
     } finally {
       setBusy(false);
     }
@@ -92,7 +142,7 @@ export default function SubscriptionPage() {
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={() => act(api.subscribeMonthly)}
+                  onClick={() => void (sub.payment_configured ? startCheckout() : act(api.subscribeMonthly))}
                   className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white disabled:opacity-50"
                 >
                   Subscribe Monthly (${Number(sub.monthly_price_usd || 4.99).toFixed(2)}/mo)

@@ -61,8 +61,8 @@ export function SeriesDetailHeader({
                   ? `${rt.remaining_unwatched_exact_minutes} min`
                   : "Unknown",
             },
-            { label: "Actual Watched", value: `${rt.actual_viewing_minutes ?? 0} min` },
-            { label: "Sessions", value: rt.viewing_session_count ?? 0 },
+            { label: "Actual Watched", value: (rt.viewing_session_count ?? 0) > 0 ? `${rt.actual_viewing_minutes ?? 0} min` : "No recorded activity" },
+            { label: "Sessions", value: (rt.viewing_session_count ?? 0) > 0 ? rt.viewing_session_count : "No recorded activity" },
             { label: "Series Status", value: series.series_status || "Unknown" },
             { label: "Library Status", value: series.status || "Unknown" },
           ]}

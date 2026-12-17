@@ -14,6 +14,10 @@ export default function DashboardPage() {
   const [error, setError] = useState("");
   const session = getStoredSession();
   const isGuest = session?.role === "guest";
+  const isAdmin = session?.role === "admin";
+  const hasOrbitAccess =
+    isAdmin ||
+    (session?.role === "user" && Boolean(session?.ai_access) && (session?.subscription_status === "active" || session?.subscription_status === "cancelled"));
 
   useEffect(() => {
     api.getDashboard().then(setData).catch((e) => setError(e.message));
@@ -44,27 +48,31 @@ export default function DashboardPage() {
         <div>
           <div className="flex items-center gap-2">
             <h1 className="text-base font-bold tracking-wide text-white">
-              {isGuest ? `Welcome, ${session?.display_name || "Guest"}` : `Welcome back, ${session?.display_name || "Boss"}`}
+              {isGuest ? `Welcome, ${session?.display_name || "Guest"}` : `Welcome back, ${session?.display_name || "User"}`}
             </h1>
             <span
               className={`text-[10px] px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
                 isGuest
                   ? "bg-blue-500/15 text-blue-300 border-blue-400/30"
-                  : "bg-cyan-500/15 text-cyan-300 border-cyan-400/30"
+                  : isAdmin
+                  ? "bg-cyan-500/15 text-cyan-300 border-cyan-400/30"
+                  : "bg-slate-700/40 text-slate-300 border-slate-500/30"
               }`}
             >
               {isGuest ? <UserCheck className="w-3 h-3" /> : <Shield className="w-3 h-3" />}
-              {isGuest ? "GUEST READ-ONLY" : "ADMIN HUD"}
+              {isGuest ? "GUEST READ-ONLY" : isAdmin ? "ADMIN HUD" : hasOrbitAccess ? "ORBIT PRO" : "FREE ACCOUNT"}
             </span>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
             {isGuest
               ? "Public entertainment archive, watching-time telemetry, and analytics."
-              : "ORBIT personal cinema intelligence, watching-time engine, and command center."}
+              : hasOrbitAccess
+              ? "ORBIT personal cinema intelligence, watching-time engine, and command center."
+              : "Your personal cinema library, watching-time engine, and analytics."}
           </p>
         </div>
 
-        {!isGuest && (
+        {hasOrbitAccess && (
           <Link
             href="/agent"
             className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-400/30 text-xs hover:bg-cyan-500/20 transition-colors"

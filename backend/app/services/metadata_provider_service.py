@@ -1,6 +1,7 @@
 """MetadataProviderService: Multi-provider orchestration (TMDB, iTunes, TVmaze, OMDb, Wikipedia/Wikidata)."""
 from __future__ import annotations
 
+import logging
 import re
 import time
 from typing import Any
@@ -10,6 +11,8 @@ import httpx
 
 from app.config import Settings
 from app.services.metadata_researcher import MetadataResearcher
+
+logger = logging.getLogger("orbit.metadata")
 
 TVMAZE_BASE = "https://api.tvmaze.com"
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
@@ -402,6 +405,15 @@ class MetadataProviderService:
             "available": any_available,
             "results": combined,
         }
+
+    def fetch_details(self, candidate: dict[str, Any], media_type: str | None = None) -> dict[str, Any]:
+        """Alias for fetch_candidate_details supporting optional media_type override."""
+        if not isinstance(candidate, dict):
+            raise ValueError("Metadata candidate must be a dictionary.")
+        payload = dict(candidate)
+        if media_type and not payload.get("media_type"):
+            payload["media_type"] = media_type
+        return self.fetch_candidate_details(payload)
 
     def fetch_candidate_details(self, candidate: dict[str, Any]) -> dict[str, Any]:
         """Fetch full normalized metadata for a candidate from its originating provider."""

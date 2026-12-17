@@ -113,7 +113,7 @@ class CommandRouterService:
     )
 
     SEARCH_PREFIX_RE = re.compile(
-        r"^(?:search(?:\s+for)?|find|look\s+up|lookup|who\s+(?:directed|starred|acted|is\s+in)|what\s+is|tell\s+me\s+about|when\s+did)\b\s*(.*)$",
+        r"^(?:search(?:\s+for)?|find|look\s+up|lookup|who\s+(?:directed|starred|acted|is\s+in)|what\s+is|tell\s+me\s+about|when\s+did|how\s+long\s+is|runtime\s+of)\b\s*(.*)$",
         re.I,
     )
 

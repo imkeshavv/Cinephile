@@ -31,3 +31,25 @@ desktop/src-tauri/target/
 # OS / Editor
 .DS_Store
 Thumbs.db
+
+# Orbit JWT secret
+backend/data/.orbit_jwt_secret
+
+# Local Cine2 database
+backend/cinephile_os.db
+
+# Orbit JWT secret
+backend/data/.orbit_jwt_secret
+
+# Private backups and exports
+backend/data/backups/
+backend/data/exports/
+
+# Project archive - inspect before publishing
+Cinephile-OS-Jarvis.zip
+
+# Local database
+backend/cinephile_os.db
+
+# Orbit authentication secret
+backend/data/.orbit_jwt_secret

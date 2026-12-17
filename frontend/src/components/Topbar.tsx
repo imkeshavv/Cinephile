@@ -3,7 +3,15 @@ import React, { useState } from "react";
 import { useRouter } from "next/navigation";
 import { Bell, Menu, Search, User } from "lucide-react";
 
-export function Topbar({ onToggleMobileNav }: { onToggleMobileNav: () => void }) {
+export function Topbar({
+  onToggleMobileNav,
+  hasOrbitAccess = false,
+  displayName = "Cinephile",
+}: {
+  onToggleMobileNav: () => void;
+  hasOrbitAccess?: boolean;
+  displayName?: string;
+}) {
   const router = useRouter();
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState("all");
@@ -48,20 +56,22 @@ export function Topbar({ onToggleMobileNav }: { onToggleMobileNav: () => void })
       </div>
 
       <div className="flex items-center gap-2">
+        {hasOrbitAccess && (
+          <button
+            onClick={() => router.push("/agent")}
+            title="Recent Agent Activity"
+            className="p-1.5 rounded text-[#9ca3af] hover:text-white hover:bg-[#262a2e]"
+          >
+            <Bell className="w-4 h-4" />
+          </button>
+        )}
         <button
-          onClick={() => router.push("/agent")}
-          title="Recent Agent Activity"
-          className="p-1.5 rounded text-[#9ca3af] hover:text-white hover:bg-[#262a2e]"
-        >
-          <Bell className="w-4 h-4" />
-        </button>
-        <button
-          onClick={() => router.push("/settings")}
-          title="Profile & Settings"
+          onClick={() => router.push("/subscription")}
+          title="Profile & Subscription"
           className="flex items-center gap-1.5 px-2 py-1 rounded bg-[#262a2e] border border-[#32373d] text-xs text-[#e5e7eb] hover:border-[#4b5563]"
         >
           <User className="w-3.5 h-3.5 text-[#a78bfa]" />
-          <span className="hidden sm:inline">Cinephile</span>
+          <span className="hidden sm:inline">{displayName}</span>
         </button>
       </div>
     </header>

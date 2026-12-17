@@ -20,7 +20,7 @@ function parseApiError(err: unknown, fallback: string): string {
 
 export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }) {
   const router = useRouter();
-  const [mode, setMode] = useState<"login" | "register" | "otp" | "forgot" | "guest">("login");
+  const [mode, setMode] = useState<"login" | "register" | "otp" | "email_otp" | "email_otp_verify" | "forgot" | "guest">("login");
   const [adminConfigured, setAdminConfigured] = useState<boolean | null>(null);
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("Boss");
@@ -82,8 +82,10 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
       }
       setStoredSession({
         token: res.access_token,
-        role: (res.role as "admin" | "user") || "admin",
-        display_name: res.display_name || username.trim() || "Boss",
+        role: (res.role as "admin" | "user") || "user",
+        display_name: res.display_name || username.trim() || "User",
+        ai_access: Boolean(res.ai_access),
+        subscription_status: res.subscription_status || (res.role === "admin" ? "active" : "inactive"),
       });
       console.info("[ORBIT:AUTH] Authentication succeeded");
       console.info("[ORBIT:AUTH] Navigation started -> /");
@@ -131,11 +133,7 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
       });
       console.info("[ORBIT:AUTH] Response received: register/send-otp");
       setResendCooldown(res.resend_cooldown_seconds ?? 60);
-      setInfo(
-        res.dev_otp
-          ? `${res.message} (Dev OTP: ${res.dev_otp})`
-          : res.message || `A 6-digit verification code has been sent to ${email}.`
-      );
+      setInfo(res.message || `A 6-digit verification code has been sent to ${email}.`);
       setMode("otp");
     } catch (err: any) {
       const msg = parseApiError(err, "Failed to send verification code.");
@@ -168,6 +166,8 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
         token: res.access_token,
         role: "user",
         display_name: res.display_name || username.trim(),
+        ai_access: false,
+        subscription_status: "inactive",
       });
       console.info("[ORBIT:AUTH] Authentication succeeded (register)");
       console.info("[ORBIT:AUTH] Navigation started -> /");
@@ -177,6 +177,57 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
       const msg = parseApiError(err, "Verification failed.");
       console.warn("[ORBIT:AUTH] Authentication failed (verify-otp):", msg);
       setError(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSendLoginOtp = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setError("");
+    setInfo("");
+    if (!email.trim() || !email.includes("@")) {
+      setError("Please enter a valid email address.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.sendLoginOtp(email.trim());
+      setResendCooldown(res.resend_cooldown_seconds ?? 60);
+      setInfo(res.message || `A 6-digit verification code has been sent to ${email}.`);
+      setMode("email_otp_verify");
+    } catch (err: any) {
+      setError(parseApiError(err, "Failed to send verification code."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleVerifyLoginOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setInfo("");
+    if (otp.trim().length !== 6) {
+      setError("Please enter the 6-digit verification code.");
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await api.verifyLoginOtp(email.trim(), otp.trim());
+      if (!res?.access_token) {
+        throw new Error("Verification did not return a valid session token.");
+      }
+      setStoredSession({
+        token: res.access_token,
+        role: (res.role as "admin" | "user") || "user",
+        display_name: res.display_name || email.trim(),
+        ai_access: Boolean(res.ai_access),
+        subscription_status: res.subscription_status || (res.role === "admin" ? "active" : "inactive"),
+      });
+      onAuthenticated();
+      router.push("/");
+    } catch (err: any) {
+      setError(parseApiError(err, "Verification failed."));
     } finally {
       setBusy(false);
     }
@@ -342,7 +393,14 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
                 className="w-full rounded-lg bg-slate-950/80 border border-slate-700 px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
               />
             </div>
-            <div className="flex justify-end">
+            <div className="flex justify-between">
+              <button
+                type="button"
+                onClick={() => { setMode("email_otp"); setOtp(""); setError(""); setInfo(""); }}
+                className="text-[11px] text-emerald-300 hover:underline"
+              >
+                Login with Email Code
+              </button>
               <button
                 type="button"
                 onClick={() => { setMode("forgot"); setError(""); setInfo(""); }}
@@ -521,6 +579,86 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
               <KeyRound className="w-3.5 h-3.5" />
               {busy ? "Processing..." : resetToken ? "Reset Password" : "Send Reset Link"}
             </button>
+          </form>
+        )}
+
+        {mode === "email_otp" && (
+          <form onSubmit={handleSendLoginOtp} noValidate className="space-y-3">
+            <div className="text-[11px] text-slate-300 bg-slate-900/70 border border-slate-700 rounded p-2.5">
+              Enter your registered email address to receive a 6-digit login verification code.
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">Email Address</label>
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                placeholder="you@gmail.com"
+                className="w-full rounded-lg bg-slate-950/80 border border-slate-700 px-3 py-2 text-xs text-white focus:border-cyan-400 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+            >
+              <MailCheck className="w-3.5 h-3.5" />
+              {busy ? "Sending Code..." : "Send Verification Code"}
+            </button>
+            <div className="text-center">
+              <button
+                type="button"
+                onClick={() => { setMode("login"); setError(""); setInfo(""); }}
+                className="text-[11px] text-slate-400 hover:text-white"
+              >
+                Back to Password Login
+              </button>
+            </div>
+          </form>
+        )}
+
+        {mode === "email_otp_verify" && (
+          <form onSubmit={handleVerifyLoginOtp} className="space-y-3">
+            <div className="text-[11px] text-slate-300 bg-slate-900/70 border border-slate-700 rounded p-2.5">
+              Enter the 6-digit verification code sent to <strong className="text-cyan-300">{email}</strong>. Code expires in 5 minutes.
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">6-Digit Verification Code</label>
+              <input
+                value={otp}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                required
+                maxLength={6}
+                placeholder="123456"
+                className="w-full text-center tracking-[0.4em] font-mono text-base rounded-lg bg-slate-950/80 border border-emerald-500/40 px-3 py-2 text-white focus:border-emerald-400 focus:outline-none"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={busy || otp.length !== 6}
+              className="w-full py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              <MailCheck className="w-3.5 h-3.5" />
+              {busy ? "Verifying..." : "Verify & Login"}
+            </button>
+            <div className="flex items-center justify-between text-[11px]">
+              <button
+                type="button"
+                disabled={busy || resendCooldown > 0}
+                onClick={() => void handleSendLoginOtp()}
+                className="text-cyan-300 hover:underline disabled:text-slate-500 disabled:no-underline"
+              >
+                {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : "Resend Verification Code"}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setMode("email_otp"); setOtp(""); setError(""); setInfo(""); }}
+                className="text-slate-400 hover:text-white"
+              >
+                Change Email
+              </button>
+            </div>
           </form>
         )}
 

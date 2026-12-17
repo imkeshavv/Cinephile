@@ -18,6 +18,8 @@ export interface OrbitSession {
   token: string;
   role: "admin" | "user" | "guest";
   display_name: string;
+  ai_access?: boolean;
+  subscription_status?: string;
 }
 
 export function getStoredSession(): OrbitSession | null {
@@ -25,6 +27,8 @@ export function getStoredSession(): OrbitSession | null {
   const token = localStorage.getItem("orbit_token");
   const role = localStorage.getItem("orbit_role") as "admin" | "user" | "guest" | null;
   const display_name = localStorage.getItem("orbit_name") || "User";
+  const ai_access = localStorage.getItem("orbit_ai_access") === "true";
+  const subscription_status = localStorage.getItem("orbit_sub_status") || (role === "admin" ? "active" : "inactive");
   if (!token || (role !== "admin" && role !== "user" && role !== "guest")) return null;
   try {
     const parts = token.split(".");
@@ -43,7 +47,7 @@ export function getStoredSession(): OrbitSession | null {
   } catch {
     // Do not wipe valid sessions if client-side decode fails; backend verify_token() is authoritative.
   }
-  return { token, role, display_name };
+  return { token, role, display_name, ai_access, subscription_status };
 }
 
 export function setStoredSession(session: OrbitSession): void {
@@ -51,14 +55,27 @@ export function setStoredSession(session: OrbitSession): void {
   localStorage.setItem("orbit_token", session.token);
   localStorage.setItem("orbit_role", session.role);
   localStorage.setItem("orbit_name", session.display_name);
+  localStorage.setItem("orbit_ai_access", String(Boolean(session.ai_access ?? (session.role === "admin"))));
+  localStorage.setItem(
+    "orbit_sub_status",
+    session.subscription_status || (session.role === "admin" ? "active" : "inactive")
+  );
   window.dispatchEvent(new Event("orbit:auth-changed"));
 }
 
 export function clearStoredSession(): void {
   if (typeof window === "undefined") return;
-  localStorage.removeItem("orbit_token");
-  localStorage.removeItem("orbit_role");
-  localStorage.removeItem("orbit_name");
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k && k.startsWith("orbit_")) keysToRemove.push(k);
+  }
+  keysToRemove.forEach((k) => localStorage.removeItem(k));
+  try {
+    sessionStorage.clear();
+  } catch {
+    /* ignore */
+  }
   window.dispatchEvent(new Event("orbit:auth-changed"));
 }
 
@@ -104,6 +121,10 @@ export const api = {
     request<any>("/api/auth/register/send-otp", { method: "POST", body: JSON.stringify(body) }),
   verifyRegistrationOtp: (body: { email: string; otp: string }) =>
     request<any>("/api/auth/register/verify-otp", { method: "POST", body: JSON.stringify(body) }),
+  sendLoginOtp: (email: string) =>
+    request<any>("/api/auth/login/send-otp", { method: "POST", body: JSON.stringify({ email }) }),
+  verifyLoginOtp: (email: string, otp: string) =>
+    request<any>("/api/auth/login/verify-otp", { method: "POST", body: JSON.stringify({ email, otp }) }),
   forgotPassword: (email: string) =>
     request<any>("/api/auth/forgot-password", { method: "POST", body: JSON.stringify({ email }) }),
   resetPassword: (body: { token: string; new_password: string; confirm_password: string }) =>
@@ -114,6 +135,10 @@ export const api = {
   authMe: () => request<any>("/api/auth/me"),
   getSubscription: () => request<any>("/api/subscription/me"),
   subscribeMonthly: () => request<any>("/api/subscription/subscribe", { method: "POST" }),
+  createSubscriptionCheckout: (success_url: string, cancel_url: string) =>
+    request<any>("/api/subscription/checkout", { method: "POST", body: JSON.stringify({ success_url, cancel_url }) }),
+  verifySubscriptionCheckout: (session_id: string) =>
+    request<any>("/api/subscription/verify-checkout", { method: "POST", body: JSON.stringify({ session_id }) }),
   cancelSubscription: () => request<any>("/api/subscription/cancel", { method: "POST" }),
   restoreSubscription: () => request<any>("/api/subscription/restore", { method: "POST" }),
   adminListUsers: (search?: string, role?: string) => {
@@ -139,6 +164,7 @@ export const api = {
   createTitle: (body: any) => request<any>("/api/library/titles", { method: "POST", body: JSON.stringify(body) }),
   updateTitle: (id: number, body: any) => request<any>(`/api/library/titles/${id}`, { method: "PATCH", body: JSON.stringify(body) }),
   deleteTitle: (id: number) => request<any>(`/api/library/titles/${id}`, { method: "DELETE" }),
+  refreshTitleMetadata: (id: number) => request<any>(`/api/library/titles/${id}/refresh-metadata`, { method: "POST" }),
   setRating: (id: number, body: any) => request<any>(`/api/library/titles/${id}/rating`, { method: "PUT", body: JSON.stringify(body) }),
   listCustomLists: () => request<any>("/api/library/lists"),
   createCustomList: (name: string, description?: string) =>
@@ -222,6 +248,7 @@ export const api = {
   voiceResume: () => request<any>("/api/voice/resume", { method: "POST" }),
   voiceShutdown: () => request<any>("/api/voice/shutdown", { method: "POST" }),
   voiceExit: () => request<any>("/api/voice/exit", { method: "POST" }),
-  voiceCommand: (text: string) => request<any>("/api/voice/command", { method: "POST", body: JSON.stringify({ text }) }),
+  voiceCommand: (text: string, signal?: AbortSignal) =>
+    request<any>("/api/voice/command", { method: "POST", body: JSON.stringify({ text }), signal }),
   voiceEvents: (after?: string) => request<any>(`/api/voice/events${after ? `?after=${encodeURIComponent(after)}` : ""}`)
 };

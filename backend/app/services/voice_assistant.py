@@ -587,7 +587,7 @@ class VoiceAssistant:
                     return [item.dict() for item in events[index + 1 :]]
         return [item.dict() for item in events]
 
-    def process_text(self, text: str) -> dict[str, Any]:
+    def process_text(self, text: str, user_id: int | None = None) -> dict[str, Any]:
         key = re.sub(r"\s+", " ", text.strip().lower())
         if not key:
             raise ValueError("Command text cannot be empty")
@@ -631,15 +631,16 @@ class VoiceAssistant:
             }
 
         now = time.monotonic()
-        self.seen_commands = {item: timestamp for item, timestamp in self.seen_commands.items() if now - timestamp < 3.0}
-        if key in self.seen_commands:
+        dedupe_key = f"{user_id or 0}:{key}"
+        self.seen_commands = {item: timestamp for item, timestamp in self.seen_commands.items() if now - timestamp < 1.2}
+        if dedupe_key in self.seen_commands:
             return {
                 "duplicate": True,
                 "recognized_transcript": text,
                 "interpreted_intent": route.intent,
                 "reply": "I already handled that command, Boss.",
             }
-        self.seen_commands[key] = now
+        self.seen_commands[dedupe_key] = now
 
         # Handle sleep / wake phrases even when sleeping
         if self.state == VoiceState.SLEEPING or self.wake_word.sleeping:
@@ -655,10 +656,12 @@ class VoiceAssistant:
         command = self.registry.parse(text)
         if command is None:
             if self.agent_handler:
+                kwargs: dict[str, Any] = {"voice_input": True}
                 if self.active_conversation_id is not None:
-                    result = self.agent_handler(text, conversation_id=self.active_conversation_id, voice_input=True)
-                else:
-                    result = self.agent_handler(text, voice_input=True)
+                    kwargs["conversation_id"] = self.active_conversation_id
+                if user_id is not None:
+                    kwargs["user_id"] = user_id
+                result = self.agent_handler(text, **kwargs)
                 if result.get("action_taken") == "voice_exit":
                     self.exit_assistant()
                     return {

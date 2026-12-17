@@ -43,7 +43,7 @@ class DatabaseManager:
             if not row:
                 self.execute(
                     conn,
-                    "INSERT INTO users (username, display_name, email, region) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO users (username, display_name, email, role, region) VALUES (?, ?, ?, 'user', ?)",
                     ("cinephile", "Cinephile", "local@cinephile.os", "IN"),
                 )
                 user = self.fetchone(conn, "SELECT id FROM users WHERE username = ?", ("cinephile",))
