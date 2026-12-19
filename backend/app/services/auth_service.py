@@ -12,6 +12,7 @@ import secrets
 import smtplib
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
+from email.utils import formataddr, formatdate, make_msgid
 from typing import Any
 
 logger = logging.getLogger("orbit.auth")
@@ -467,11 +468,24 @@ class AuthService:
         }
 
     def _send_verification_email(self, to_email: str, otp_code: str) -> None:
-        subject = "Cine2 – Your Login Verification Code"
+        subject = f"ORBIT verification code: {otp_code}"
         body = (
-            f"Your Cine2 verification code is: {otp_code}\n\n"
+            f"Hi,\n\n"
+            f"Your ORBIT verification code is {otp_code}.\n"
             "This code expires in 5 minutes.\n\n"
-            "If you did not request this code, please ignore this email.\n"
+            "If you did not request this code, you can safely ignore this email.\n"
+        )
+        html_body = (
+            "<div style=\"font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;"
+            "color:#0f172a;background:#f8fafc;border-radius:12px;\">"
+            "<h2 style=\"margin:0 0 12px;font-size:18px;color:#0f172a;\">ORBIT Verification Code</h2>"
+            "<p style=\"margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;\">"
+            "Use the 6-digit code below to verify your email address. It expires in 5 minutes.</p>"
+            f"<div style=\"font-size:28px;font-weight:700;letter-spacing:6px;text-align:center;"
+            f"padding:14px 20px;background:#0f172a;color:#38bdf8;border-radius:8px;margin:0 0 16px;\">{otp_code}</div>"
+            "<p style=\"margin:0;font-size:12px;color:#64748b;\">"
+            "If you did not request this code, you can safely ignore this email.</p>"
+            "</div>"
         )
         resend_key = os.getenv("RESEND_API_KEY", "").strip()
         if resend_key:
@@ -481,10 +495,11 @@ class AuthService:
                     "https://api.resend.com/emails",
                     headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
                     json={
-                        "from": os.getenv("RESEND_FROM", "Cine2 <onboarding@resend.dev>"),
+                        "from": os.getenv("RESEND_FROM", "ORBIT <onboarding@resend.dev>"),
                         "to": [to_email],
                         "subject": subject,
                         "text": body,
+                        "html": html_body,
                     },
                     timeout=10.0,
                 )
@@ -509,11 +524,16 @@ class AuthService:
                     "Gmail SMTP requires SMTP_USER and SMTP_PASS (16-character Gmail App Password) in .env."
                 )
             sender = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@cine2.local"
+            domain = sender.split("@")[-1].rstrip(">") if "@" in sender else "orbit.local"
             msg = EmailMessage()
             msg["Subject"] = subject
-            msg["From"] = sender
+            msg["From"] = sender if "<" in sender else formataddr(("ORBIT", sender))
             msg["To"] = to_email
+            msg["Reply-To"] = sender
+            msg["Date"] = formatdate(localtime=True)
+            msg["Message-ID"] = make_msgid(domain=domain)
             msg.set_content(body)
+            msg.add_alternative(html_body, subtype="html")
             try:
                 if port == 465:
                     with smtplib.SMTP_SSL(host, port, timeout=12) as s:
