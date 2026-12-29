@@ -9,6 +9,7 @@ logger = logging.getLogger("orbit.api")
 from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
+from app.services.auth_service import RateLimitError
 from app.models.schemas import (
     AgentChatRequest,
     AgentConfirmationRequest,
@@ -160,6 +161,8 @@ def register_send_otp(request: Request, body: SendOtpRequest):
             display_name=body.display_name,
             ip_address=ip,
         )
+    except RateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -171,6 +174,8 @@ def login_send_otp(request: Request, body: LoginOtpRequest):
     ip = request.client.host if request.client else None
     try:
         return _c(request).auth.send_login_otp(email=body.email, ip_address=ip)
+    except RateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except RuntimeError as exc:
@@ -205,7 +210,10 @@ def register_verify_otp(request: Request, body: VerifyOtpRequest):
 
 @auth_router.post("/forgot-password")
 def forgot_password(request: Request, body: ForgotPasswordRequest):
-    return _c(request).auth.request_password_reset(body.email)
+    try:
+        return _c(request).auth.request_password_reset(body.email)
+    except RateLimitError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
 
 
 @auth_router.post("/reset-password")

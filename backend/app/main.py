@@ -105,7 +105,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             client = scope.get("client")
             client_ip = client[0] if client else "local"
             if not (method == "GET" and path in ("/api/auth/status", "/api/auth/me", "/health")):
-                is_strict_auth = path.startswith(("/api/auth/register", "/api/auth/forgot-password", "/api/auth/reset-password"))
+                is_strict_auth = path.startswith(
+                    (
+                        "/api/auth/register",
+                        "/api/auth/login/send-otp",
+                        "/api/auth/login/verify-otp",
+                        "/api/auth/forgot-password",
+                        "/api/auth/reset-password",
+                    )
+                )
                 bucket = f"auth:{path}" if path.startswith("/api/auth/") else (path.split("/")[2] if path.count("/") >= 2 else "root")
                 limit = 20 if is_strict_auth else (60 if path.startswith("/api/auth/") else 300)
                 if not container.rate_limiter.check(f"{client_ip}:{bucket}", max_requests=limit):

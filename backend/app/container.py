@@ -47,8 +47,8 @@ class ServiceContainer:
         self.settings = settings or get_settings()
         self.db = DatabaseManager(self.settings.database_url)
         self.db.init_db()
-        self.auth = AuthService(self.db, self.settings)
         self.rate_limiter = RateLimiter()
+        self.auth = AuthService(self.db, self.settings, rate_limiter=self.rate_limiter)
         self.ws = WebSocketManager()
 
         self.resolver = TitleResolver(self.db)

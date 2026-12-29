@@ -96,7 +96,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const msg = err instanceof Error ? err.message : "Network error";
     throw new Error(`Unable to reach ORBIT backend (${API_BASE}): ${msg}`);
   }
-  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+  if (res.status === 401 && (path === "/api/auth/me" || !path.startsWith("/api/auth/"))) {
     clearStoredSession();
   }
   if (!res.ok) {

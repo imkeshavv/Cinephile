@@ -3,6 +3,7 @@ import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { KeyRound, Lock, MailCheck, Shield, Sparkles, UserCheck, UserPlus } from "lucide-react";
 import { api, setStoredSession } from "@/lib/api";
+import { OtpInputBoxes } from "./OtpInputBoxes";
 
 function parseApiError(err: unknown, fallback: string): string {
   const raw = err instanceof Error ? err.message : String(err || fallback);
@@ -483,15 +484,8 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
               Enter the 6-digit verification code sent to <strong className="text-cyan-300">{email}</strong>. Code expires in 5 minutes.
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">6-Digit Verification Code</label>
-              <input
-                value={otp}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                required
-                maxLength={6}
-                placeholder="123456"
-                className="w-full text-center tracking-[0.4em] font-mono text-base rounded-lg bg-slate-950/80 border border-emerald-500/40 px-3 py-2 text-white focus:border-emerald-400 focus:outline-none"
-              />
+              <label className="block text-[11px] text-slate-400 mb-2 text-center">6-Digit Verification Code</label>
+              <OtpInputBoxes value={otp} onChange={setOtp} disabled={busy} />
             </div>
             <button
               type="submit"
@@ -624,15 +618,8 @@ export function WelcomeGate({ onAuthenticated }: { onAuthenticated: () => void }
               Enter the 6-digit verification code sent to <strong className="text-cyan-300">{email}</strong>. Code expires in 5 minutes.
             </div>
             <div>
-              <label className="block text-[11px] text-slate-400 mb-1">6-Digit Verification Code</label>
-              <input
-                value={otp}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, "").slice(0, 6))}
-                required
-                maxLength={6}
-                placeholder="123456"
-                className="w-full text-center tracking-[0.4em] font-mono text-base rounded-lg bg-slate-950/80 border border-emerald-500/40 px-3 py-2 text-white focus:border-emerald-400 focus:outline-none"
-              />
+              <label className="block text-[11px] text-slate-400 mb-2 text-center">6-Digit Verification Code</label>
+              <OtpInputBoxes value={otp} onChange={setOtp} disabled={busy} ariaLabelPrefix="Login code digit" />
             </div>
             <button
               type="submit"

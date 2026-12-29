@@ -36,6 +36,8 @@ class DatabaseManager:
                     ("subscription_plan", "ALTER TABLE users ADD COLUMN subscription_plan TEXT"),
                     ("subscription_expires_at", "ALTER TABLE users ADD COLUMN subscription_expires_at TEXT"),
                     ("subscription_cancelled_at", "ALTER TABLE users ADD COLUMN subscription_cancelled_at TEXT"),
+                    ("is_email_verified", "ALTER TABLE users ADD COLUMN is_email_verified INTEGER NOT NULL DEFAULT 1"),
+                    ("email_verified_at", "ALTER TABLE users ADD COLUMN email_verified_at TEXT"),
                 ):
                     if col not in cols:
                         conn.execute(ddl)

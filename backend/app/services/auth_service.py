@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
@@ -19,6 +20,11 @@ logger = logging.getLogger("orbit.auth")
 
 from app.config import Settings
 from app.db.database import DatabaseManager
+from app.services.rate_limiter import RateLimiter
+
+
+class RateLimitError(Exception):
+    """Raised when per-email or per-action rate limits are exceeded."""
 
 
 def hash_password(password: str) -> str:
@@ -52,9 +58,10 @@ def _b64url_decode(val: str) -> bytes:
 class AuthService:
     """Single-administrator authentication + read-only named guest sessions."""
 
-    def __init__(self, db: DatabaseManager, settings: Settings):
+    def __init__(self, db: DatabaseManager, settings: Settings, rate_limiter: RateLimiter | None = None):
         self.db = db
         self.settings = settings
+        self.rate_limiter = rate_limiter or RateLimiter()
         # Ephemeral secret fallback if ORBIT_JWT_SECRET is not set in .env
         self._secret = (
             settings.jwt_secret
@@ -133,7 +140,7 @@ class AuthService:
         with self.db.transaction() as conn:
             user = self.db.fetchone(
                 conn,
-                "SELECT id, username, display_name, email, role, password_hash, is_active, subscription_status, subscription_expires_at "
+                "SELECT id, username, display_name, email, role, password_hash, is_active, is_email_verified, subscription_status, subscription_expires_at "
                 "FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(COALESCE(email,'')) = LOWER(?)",
                 (ident, ident),
             )
@@ -143,6 +150,9 @@ class AuthService:
             if not verify_password(password, user.get("password_hash")):
                 self.log_audit(user["id"], "anonymous", username, "login_failed", ip_address=ip_address)
                 raise PermissionError("Invalid credentials.")
+            if not int(user.get("is_email_verified") or 0):
+                self.log_audit(user["id"], "anonymous", username, "login_unverified_blocked", ip_address=ip_address)
+                raise PermissionError("Email address is not verified. Please verify your email before logging in.")
             uid = int(user["id"])
             role = user.get("role") or "user"
             display_name = user["display_name"] or user["username"]
@@ -204,6 +214,7 @@ class AuthService:
         """Validate registration fields, enforce 60s cooldown, and send a 6-digit email verification OTP."""
         uname = username.strip()
         em = email.strip().lower()
+        self._check_email_rate_limit(em, "register_otp")
         if len(uname) < 3 or not re.match(r"^[a-zA-Z0-9_.-]+$", uname):
             raise ValueError("Username must be at least 3 characters (letters, numbers, _, ., -).")
         if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
@@ -314,9 +325,9 @@ class AuthService:
             self.db.execute(conn, "UPDATE email_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
             cur = self.db.execute(
                 conn,
-                "INSERT INTO users (username, display_name, email, role, password_hash, is_active, subscription_status) "
-                "VALUES (?, ?, ?, 'user', ?, 1, 'inactive')",
-                (row["username"], row["display_name"], em, row["password_hash"]),
+                "INSERT INTO users (username, display_name, email, role, password_hash, is_active, is_email_verified, email_verified_at, subscription_status) "
+                "VALUES (?, ?, ?, 'user', ?, 1, 1, ?, 'inactive')",
+                (row["username"], row["display_name"], em, row["password_hash"], now_iso),
             )
             uid = int(cur.lastrowid)
             self.db.execute(conn, "INSERT OR IGNORE INTO export_preferences (user_id) VALUES (?)", (uid,))
@@ -339,6 +350,7 @@ class AuthService:
         em = email.strip().lower()
         if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
             raise ValueError("Please enter a valid email address.")
+        self._check_email_rate_limit(em, "login_otp")
 
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
@@ -365,10 +377,10 @@ class AuthService:
 
             user = self.db.fetchone(
                 conn,
-                "SELECT id, username, is_active FROM users WHERE LOWER(COALESCE(email,'')) = ?",
+                "SELECT id, username, is_active, is_email_verified FROM users WHERE LOWER(COALESCE(email,'')) = ?",
                 (em,),
             )
-            if user and user.get("is_active"):
+            if user and user.get("is_active") and int(user.get("is_email_verified") or 0):
                 user_id = int(user["id"])
                 should_send = True
                 self.db.execute(
@@ -385,7 +397,10 @@ class AuthService:
 
         if should_send:
             try:
-                self._send_verification_email(em, otp_code)
+                if "_send_verification_email" in self.__dict__:
+                    self._send_verification_email(em, otp_code)
+                else:
+                    self._send_login_otp_email(em, otp_code)
             except Exception:
                 with self.db.transaction() as conn:
                     self.db.execute(
@@ -441,12 +456,14 @@ class AuthService:
 
             user = self.db.fetchone(
                 conn,
-                "SELECT id, username, display_name, email, role, is_active, subscription_status, subscription_expires_at "
+                "SELECT id, username, display_name, email, role, is_active, is_email_verified, subscription_status, subscription_expires_at "
                 "FROM users WHERE id = ?",
                 (row["user_id"],),
             )
             if not user or not user.get("is_active"):
                 raise PermissionError("Account is disabled or unavailable.")
+            if not int(user.get("is_email_verified") or 0):
+                raise PermissionError("Email address is not verified. Please verify your email before logging in.")
 
             self.db.execute(conn, "UPDATE login_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
             uid = int(user["id"])
@@ -467,50 +484,83 @@ class AuthService:
             "subscription_status": "active" if role == "admin" else sub_status,
         }
 
-    def _send_verification_email(self, to_email: str, otp_code: str) -> None:
-        subject = f"ORBIT verification code: {otp_code}"
-        body = (
-            f"Hi,\n\n"
-            f"Your ORBIT verification code is {otp_code}.\n"
-            "This code expires in 5 minutes.\n\n"
-            "If you did not request this code, you can safely ignore this email.\n"
-        )
-        html_body = (
-            "<div style=\"font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;"
-            "color:#0f172a;background:#f8fafc;border-radius:12px;\">"
-            "<h2 style=\"margin:0 0 12px;font-size:18px;color:#0f172a;\">ORBIT Verification Code</h2>"
-            "<p style=\"margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;\">"
-            "Use the 6-digit code below to verify your email address. It expires in 5 minutes.</p>"
-            f"<div style=\"font-size:28px;font-weight:700;letter-spacing:6px;text-align:center;"
-            f"padding:14px 20px;background:#0f172a;color:#38bdf8;border-radius:8px;margin:0 0 16px;\">{otp_code}</div>"
-            "<p style=\"margin:0;font-size:12px;color:#64748b;\">"
-            "If you did not request this code, you can safely ignore this email.</p>"
-            "</div>"
-        )
+    def _check_email_rate_limit(
+        self,
+        email: str,
+        action: str,
+        max_requests: int = 5,
+        window_seconds: int = 300,
+        max_hourly: int = 6,
+    ) -> None:
+        if not self.rate_limiter.check(f"email:{action}:{email}", max_requests=max_requests, window_seconds=window_seconds):
+            raise RateLimitError("Too many requests for this email address. Please try again later.")
+        if not self.rate_limiter.check(f"email_hourly:{action}:{email}", max_requests=max_hourly, window_seconds=3600):
+            raise RateLimitError("Maximum resend limit reached for this email address. Please try again later.")
+
+    def _send_email(
+        self,
+        to_email: str,
+        subject: str,
+        text_body: str,
+        html_body: str,
+        context_label: str = "Email",
+    ) -> None:
+        nextjs_email_url = os.getenv("NEXTJS_EMAIL_API_URL", "").strip()
+        if nextjs_email_url:
+            internal_secret = os.getenv("ORBIT_INTERNAL_EMAIL_SECRET", "").strip()
+            try:
+                import httpx
+                resp = httpx.post(
+                    nextjs_email_url,
+                    headers={
+                        "Content-Type": "application/json",
+                        **({"x-orbit-email-secret": internal_secret} if internal_secret else {}),
+                    },
+                    json={
+                        "type": "custom",
+                        "to": to_email,
+                        "subject": subject,
+                        "text": text_body,
+                        "html": html_body,
+                    },
+                    timeout=12.0,
+                )
+                if resp.status_code >= 300:
+                    logger.error("[ORBIT:EMAIL] Next.js Nodemailer API failed for %s status=%s", context_label, resp.status_code)
+                    raise RuntimeError("Email delivery failed via Nodemailer service.")
+                return
+            except RuntimeError:
+                raise
+            except Exception as exc:
+                logger.error("[ORBIT:EMAIL] Next.js Nodemailer API error for %s: %s", context_label, exc)
+                raise RuntimeError("Email delivery failed. Please try again later.") from exc
+
         resend_key = os.getenv("RESEND_API_KEY", "").strip()
         if resend_key:
+            raw_from = os.getenv("RESEND_FROM", "").strip() or "onboarding@resend.dev"
+            resend_from = raw_from if "<" in raw_from else formataddr(("ORBIT", raw_from))
             try:
                 import httpx
                 resp = httpx.post(
                     "https://api.resend.com/emails",
                     headers={"Authorization": f"Bearer {resend_key}", "Content-Type": "application/json"},
                     json={
-                        "from": os.getenv("RESEND_FROM", "ORBIT <onboarding@resend.dev>"),
+                        "from": resend_from,
                         "to": [to_email],
                         "subject": subject,
-                        "text": body,
+                        "text": text_body,
                         "html": html_body,
                     },
                     timeout=10.0,
                 )
                 if resp.status_code >= 300:
-                    logger.error("[ORBIT:EMAIL] Resend API failed status=%s", resp.status_code)
+                    logger.error("[ORBIT:EMAIL] Resend API failed for %s status=%s", context_label, resp.status_code)
                     raise RuntimeError("Email delivery failed via email provider.")
                 return
             except RuntimeError:
                 raise
             except Exception as exc:
-                logger.error("[ORBIT:EMAIL] Resend API error: %s", exc)
+                logger.error("[ORBIT:EMAIL] Resend API error for %s: %s", context_label, exc)
                 raise RuntimeError("Email delivery failed. Please try again later.") from exc
 
         host = os.getenv("SMTP_HOST", "").strip()
@@ -523,16 +573,20 @@ class AuthService:
                 raise RuntimeError(
                     "Gmail SMTP requires SMTP_USER and SMTP_PASS (16-character Gmail App Password) in .env."
                 )
-            sender = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@cine2.local"
+            sender = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@orbit.local"
+            from_name = os.getenv("SMTP_FROM_NAME", "ORBIT").strip() or "ORBIT"
             domain = sender.split("@")[-1].rstrip(">") if "@" in sender else "orbit.local"
+            request_id = secrets.token_hex(8)
+            ts = datetime.now(timezone.utc).isoformat()
             msg = EmailMessage()
             msg["Subject"] = subject
-            msg["From"] = sender if "<" in sender else formataddr(("ORBIT", sender))
+            msg["From"] = sender if "<" in sender else formataddr((from_name, sender))
             msg["To"] = to_email
             msg["Reply-To"] = sender
             msg["Date"] = formatdate(localtime=True)
             msg["Message-ID"] = make_msgid(domain=domain)
-            msg.set_content(body)
+            msg["X-Entity-Ref-ID"] = request_id
+            msg.set_content(text_body)
             msg.add_alternative(html_body, subtype="html")
             try:
                 if port == 465:
@@ -548,16 +602,35 @@ class AuthService:
                         if smtp_user and smtp_pass:
                             s.login(smtp_user, smtp_pass)
                         s.send_message(msg)
-                logger.info("[ORBIT:EMAIL] Verification email delivered via SMTP host=%s", host)
+                logger.info(
+                    "[ORBIT:EMAIL:METRICS] request_id=%s context=%s status=accepted_by_smtp host=%s timestamp=%s",
+                    request_id,
+                    context_label,
+                    host,
+                    ts,
+                )
                 return
             except smtplib.SMTPAuthenticationError as exc:
-                logger.error("[ORBIT:EMAIL] SMTP authentication failed for user=%s: %s", smtp_user, exc)
+                logger.error(
+                    "[ORBIT:EMAIL:METRICS] request_id=%s context=%s status=failed reason=auth_error timestamp=%s",
+                    request_id,
+                    context_label,
+                    ts,
+                )
                 raise RuntimeError(
                     "SMTP authentication failed. For Gmail, use your Gmail address in SMTP_USER and a 16-character Gmail App Password in SMTP_PASS."
                 ) from exc
             except Exception as exc:
-                logger.error("[ORBIT:EMAIL] SMTP delivery error host=%s port=%s: %s", host, port, exc)
-                raise RuntimeError("Failed to deliver verification email via SMTP. Check SMTP host, port, and credentials.") from exc
+                logger.error(
+                    "[ORBIT:EMAIL:METRICS] request_id=%s context=%s status=failed host=%s port=%s timestamp=%s error=%s",
+                    request_id,
+                    context_label,
+                    host,
+                    port,
+                    ts,
+                    exc,
+                )
+                raise RuntimeError("Failed to deliver email via SMTP. Check SMTP host, port, and credentials.") from exc
 
         if self.settings.environment == "test":
             return
@@ -566,8 +639,53 @@ class AuthService:
             "Email service is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS (Gmail App Password) or RESEND_API_KEY."
         )
 
-    def request_password_reset(self, email: str, reset_base_url: str = "http://localhost:3000/login") -> dict[str, Any]:
+    def _send_verification_email(self, to_email: str, otp_code: str) -> None:
+        subject = "Verify your email for ORBIT"
+        body = (
+            "Welcome to ORBIT!\n\n"
+            f"Your email verification code is {otp_code}.\n"
+            "This code expires in 5 minutes.\n\n"
+            "Ignore this if you didn't sign up.\n"
+        )
+        html_body = (
+            "<div style=\"font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;\">"
+            "<p>Welcome to ORBIT.</p>"
+            f"<p>Your email verification code is: <strong>{otp_code}</strong></p>"
+            "<p>This code expires in 5 minutes.</p>"
+            "<p style=\"color:#6b7280;font-size:12px;\">Ignore this if you didn't sign up.</p>"
+            "</div>"
+        )
+        self._send_email(to_email, subject, body, html_body, context_label="Verification email")
+
+    def _send_login_otp_email(self, to_email: str, otp_code: str) -> None:
+        subject = "Your ORBIT login code"
+        body = (
+            "Hi,\n\n"
+            f"Your ORBIT login code is {otp_code}.\n"
+            "This code expires in 5 minutes.\n\n"
+            "If you didn't try to log in, you can safely ignore this email.\n"
+        )
+        html_body = (
+            "<div style=\"font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;\">"
+            "<p>Hi,</p>"
+            f"<p>Your ORBIT login code is: <strong>{otp_code}</strong></p>"
+            "<p>This code expires in 5 minutes.</p>"
+            "<p style=\"color:#6b7280;font-size:12px;\">If you didn't try to log in, you can safely ignore this email.</p>"
+            "</div>"
+        )
+        self._send_email(to_email, subject, body, html_body, context_label="Login OTP email")
+
+    def _resolve_reset_base_url(self) -> str:
+        configured = (self.settings.frontend_reset_url or os.getenv("FRONTEND_RESET_URL", "")).strip()
+        if configured:
+            return configured
+        if self.settings.environment == "development":
+            return "http://localhost:3000/login"
+        raise RuntimeError("FRONTEND_RESET_URL must be configured outside development.")
+
+    def request_password_reset(self, email: str, reset_base_url: str | None = None) -> dict[str, Any]:
         em = email.strip().lower()
+        self._check_email_rate_limit(em, "password_reset")
         dev_token: str | None = None
         audit_user: tuple[int, str, str] | None = None
         raw_token: str | None = None
@@ -586,36 +704,48 @@ class AuthService:
                 if self.settings.environment != "production":
                     dev_token = raw_token
         if audit_user and raw_token:
-            self._send_reset_email(audit_user[2], audit_user[1], f"{reset_base_url}?reset_token={raw_token}")
+            try:
+                base = (reset_base_url or self._resolve_reset_base_url()).strip()
+                sep = "&" if "?" in base else "?"
+                self._send_reset_email(audit_user[2], audit_user[1], f"{base}{sep}reset_token={raw_token}")
+            except Exception as exc:
+                logger.error("[ORBIT:EMAIL] Password reset email failed for user_id=%s: %s", audit_user[0], exc)
             self.log_audit(audit_user[0], "user", audit_user[1], "password_reset_requested")
         out: dict[str, Any] = {
             "message": "If an account matches that email, a password reset link has been sent."
         }
-        if dev_token and not os.getenv("SMTP_HOST"):
+        if dev_token and not os.getenv("SMTP_HOST") and not os.getenv("RESEND_API_KEY"):
             out["dev_reset_token"] = dev_token
         return out
 
-    @staticmethod
-    def _send_reset_email(to_email: str, username: str, reset_link: str) -> None:
-        host = os.getenv("SMTP_HOST", "").strip()
-        if not host:
-            return
-        port = int(os.getenv("SMTP_PORT", "587"))
-        smtp_user = os.getenv("SMTP_USER", "").strip()
-        smtp_pass = os.getenv("SMTP_PASS", "").strip()
-        msg = EmailMessage()
-        msg["Subject"] = "ORBIT Password Reset"
-        msg["From"] = os.getenv("SMTP_FROM", smtp_user or "noreply@orbit.local")
-        msg["To"] = to_email
-        msg.set_content(f"Hi {username},\n\nReset your ORBIT password using this link (valid for 30 minutes):\n{reset_link}\n")
-        try:
-            with smtplib.SMTP(host, port, timeout=10) as s:
-                s.starttls()
-                if smtp_user and smtp_pass:
-                    s.login(smtp_user, smtp_pass)
-                s.send_message(msg)
-        except Exception:
-            pass
+    def _send_reset_email(self, to_email: str, username: str, reset_link: str) -> None:
+        subject = "ORBIT Password Reset"
+        text_body = (
+            f"Hi {username},\n\n"
+            "Reset your ORBIT password using this link (valid for 30 minutes):\n"
+            f"{reset_link}\n\n"
+            "If you did not request a password reset, you can safely ignore this email.\n"
+        )
+        safe_name = html.escape(username)
+        safe_link = html.escape(reset_link, quote=True)
+        html_body = (
+            "<div style=\"font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;"
+            "color:#0f172a;background:#f8fafc;border-radius:12px;\">"
+            "<h2 style=\"margin:0 0 12px;font-size:18px;color:#0f172a;\">ORBIT Password Reset</h2>"
+            f"<p style=\"margin:0 0 12px;font-size:14px;line-height:1.5;color:#334155;\">Hi {safe_name},</p>"
+            "<p style=\"margin:0 0 16px;font-size:14px;line-height:1.5;color:#334155;\">"
+            "Click the button below to reset your ORBIT password. This link expires in 30 minutes.</p>"
+            f"<div style=\"text-align:center;margin:0 0 16px;\">"
+            f"<a href=\"{safe_link}\" style=\"display:inline-block;padding:12px 24px;background:#0f172a;"
+            "color:#38bdf8;text-decoration:none;font-weight:700;border-radius:8px;font-size:14px;\">Reset Password</a>"
+            "</div>"
+            f"<p style=\"margin:0 0 12px;font-size:12px;color:#64748b;word-break:break-all;\">"
+            f"Or copy this link into your browser: {safe_link}</p>"
+            "<p style=\"margin:0;font-size:12px;color:#64748b;\">"
+            "If you did not request a password reset, you can safely ignore this email.</p>"
+            "</div>"
+        )
+        self._send_email(to_email, subject, text_body, html_body, context_label="Password reset email")
 
     def reset_password_with_token(self, token: str, new_password: str, confirm_password: str) -> dict[str, Any]:
         if new_password != confirm_password:
@@ -945,10 +1075,13 @@ class AuthService:
                 logger.warning("[ORBIT:AUTH] JWT rejected: category=invalid_sub_type")
                 raise PermissionError("Invalid user identifier in token.")
             with self.db.transaction() as conn:
-                row = self.db.fetchone(conn, "SELECT is_active, role FROM users WHERE id = ?", (int(sub_str),))
+                row = self.db.fetchone(conn, "SELECT is_active, role, is_email_verified FROM users WHERE id = ?", (int(sub_str),))
                 if not row or not row.get("is_active"):
                     logger.warning("[ORBIT:AUTH] JWT rejected: category=user_missing_or_disabled sub=%s", sub_str)
                     raise PermissionError("Account is disabled or deleted.")
+                if not int(row.get("is_email_verified") or 0):
+                    logger.warning("[ORBIT:AUTH] JWT rejected: category=email_unverified sub=%s", sub_str)
+                    raise PermissionError("Email address is not verified.")
                 payload["role"] = row.get("role") or role
         return payload
 

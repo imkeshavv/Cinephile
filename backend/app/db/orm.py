@@ -31,6 +31,8 @@ class UserORM(Base):
     role = Column(String, nullable=False, default="user")
     password_hash = Column(Text)
     is_active = Column(Integer, nullable=False, default=1)
+    is_email_verified = Column(Integer, nullable=False, default=1)
+    email_verified_at = Column(String)
     subscription_status = Column(String, default="inactive")
     subscription_plan = Column(String)
     subscription_start_at = Column(String)

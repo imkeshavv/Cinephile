@@ -69,6 +69,7 @@ class Settings:
     cors_origins: str = os.getenv(
         "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,tauri://localhost"
     )
+    frontend_reset_url: str = os.getenv("FRONTEND_RESET_URL", "")
     metadata_request_timeout: float = float(os.getenv("METADATA_TIMEOUT_SECONDS", "10.0"))
 
     @property
@@ -172,4 +173,5 @@ def get_settings() -> Settings:
         cors_origins=os.getenv(
             "CORS_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000,tauri://localhost"
         ),
+        frontend_reset_url=os.getenv("FRONTEND_RESET_URL", ""),
     )
