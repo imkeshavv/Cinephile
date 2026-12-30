@@ -84,8 +84,8 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
         self.assertEqual(len(sent_messages), 1)
 
         msg = sent_messages[0]
-        self.assertEqual(msg["Subject"], "Verify your email for ORBIT")
-        self.assertIn("ORBIT <noreply@orbit.example.com>", msg["From"])
+        self.assertRegex(msg["Subject"], r"^\d{6} is your ORBIT verification code$")
+        self.assertIn("ORBIT Admin <noreply@orbit.example.com>", msg["From"])
         self.assertEqual(msg["Reply-To"], "noreply@orbit.example.com")
         self.assertTrue(msg["Date"])
         self.assertTrue(msg["Message-ID"])
@@ -93,8 +93,8 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
 
         plain_part = msg.get_body(preferencelist=("plain",)).get_content()
         html_part = msg.get_body(preferencelist=("html",)).get_content()
-        self.assertIn("Welcome to ORBIT", plain_part)
-        self.assertIn("Ignore this if you didn't sign up.", plain_part)
+        self.assertIn("Your ORBIT verification code is:", plain_part)
+        self.assertIn("If you did not ask for this code, you can ignore this email.", plain_part)
         self.assertRegex(plain_part, r"\b\d{6}\b")
         self.assertRegex(html_part, r"\b\d{6}\b")
 
@@ -123,7 +123,7 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
 
         msg = sent_messages[0]
         self.assertEqual(msg["Subject"], "ORBIT Password Reset")
-        self.assertIn("ORBIT <noreply@orbit.example.com>", msg["From"])
+        self.assertIn("ORBIT Admin <noreply@orbit.example.com>", msg["From"])
         self.assertEqual(msg["Reply-To"], "noreply@orbit.example.com")
         self.assertTrue(msg["Date"])
         self.assertTrue(msg["Message-ID"])
@@ -260,9 +260,9 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(len(sent_messages), 1)
         msg = sent_messages[0]
-        self.assertEqual(msg["Subject"], "Your ORBIT login code")
+        self.assertRegex(msg["Subject"], r"^\d{6} is your ORBIT login code$")
         plain = msg.get_body(preferencelist=("plain",)).get_content()
-        self.assertIn("log in", plain.lower())
+        self.assertIn("Your ORBIT login code is:", plain)
         self.assertNotIn("sign up", plain.lower())
 
         # Extract login OTP and verify it CANNOT be used for registration verification
@@ -375,4 +375,4 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
         self.assertEqual(mock_post.call_args.kwargs["headers"]["x-orbit-email-secret"], "internal_secret_123")
         payload = mock_post.call_args.kwargs["json"]
         self.assertEqual(payload["to"], "nodemail@example.com")
-        self.assertEqual(payload["subject"], "Verify your email for ORBIT")
+        self.assertRegex(payload["subject"], r"^\d{6} is your ORBIT verification code$")

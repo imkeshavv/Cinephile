@@ -40,7 +40,7 @@ function getSmtpConfig() {
   const user = (process.env.SMTP_USER || "").trim();
   const pass = (process.env.SMTP_PASS || "").trim();
   const rawFrom = (process.env.SMTP_FROM || user || "noreply@orbit.local").trim();
-  const fromName = sanitizeHeaderValue(process.env.SMTP_FROM_NAME || "ORBIT") || "ORBIT";
+  const fromName = sanitizeHeaderValue(process.env.SMTP_FROM_NAME || "ORBIT Admin") || "ORBIT Admin";
 
   if (!host) {
     throw new Error("SMTP_HOST is not configured.");
@@ -128,41 +128,45 @@ export async function sendOrbitEmail(
 }
 
 export async function sendVerificationEmail(to: string, otpCode: string) {
-  const safeCode = escapeHtml(otpCode.trim());
+  const code = otpCode.trim();
+  const safeCode = escapeHtml(code);
   return sendOrbitEmail({
     to,
-    subject: "Verify your email for ORBIT",
+    subject: `${code} is your ORBIT verification code`,
     text:
-      `Welcome to ORBIT!\n\n` +
-      `Your email verification code is ${otpCode.trim()}.\n` +
-      `This code expires in 5 minutes.\n\n` +
-      `Ignore this if you didn't sign up.\n`,
+      `Hi,\n\n` +
+      `Your ORBIT verification code is: ${code}\n` +
+      `It expires in 5 minutes and can be used only once.\n\n` +
+      `If you did not ask for this code, you can ignore this email.\n\n` +
+      `ORBIT\n`,
     html:
       `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;">` +
-      `<p>Welcome to ORBIT.</p>` +
-      `<p>Your email verification code is: <strong>${safeCode}</strong></p>` +
-      `<p>This code expires in 5 minutes.</p>` +
-      `<p style="color:#6b7280;font-size:12px;">Ignore this if you didn't sign up.</p>` +
+      `<p>Hi,</p>` +
+      `<p>Your ORBIT verification code is: ${safeCode}<br/>It expires in 5 minutes and can be used only once.</p>` +
+      `<p>If you did not ask for this code, you can ignore this email.</p>` +
+      `<p style="color:#6b7280;">ORBIT</p>` +
       `</div>`,
   });
 }
 
 export async function sendLoginOtpEmail(to: string, otpCode: string) {
-  const safeCode = escapeHtml(otpCode.trim());
+  const code = otpCode.trim();
+  const safeCode = escapeHtml(code);
   return sendOrbitEmail({
     to,
-    subject: "Your ORBIT login code",
+    subject: `${code} is your ORBIT login code`,
     text:
       `Hi,\n\n` +
-      `Your ORBIT login code is ${otpCode.trim()}.\n` +
-      `This code expires in 5 minutes.\n\n` +
-      `If you didn't try to log in, you can safely ignore this email.\n`,
+      `Your ORBIT login code is: ${code}\n` +
+      `It expires in 5 minutes and can be used only once.\n\n` +
+      `If you did not ask for this code, you can ignore this email.\n\n` +
+      `ORBIT\n`,
     html:
       `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;">` +
       `<p>Hi,</p>` +
-      `<p>Your ORBIT login code is: <strong>${safeCode}</strong></p>` +
-      `<p>This code expires in 5 minutes.</p>` +
-      `<p style="color:#6b7280;font-size:12px;">If you didn't try to log in, you can safely ignore this email.</p>` +
+      `<p>Your ORBIT login code is: ${safeCode}<br/>It expires in 5 minutes and can be used only once.</p>` +
+      `<p>If you did not ask for this code, you can ignore this email.</p>` +
+      `<p style="color:#6b7280;">ORBIT</p>` +
       `</div>`,
   });
 }

@@ -574,7 +574,7 @@ class AuthService:
                     "Gmail SMTP requires SMTP_USER and SMTP_PASS (16-character Gmail App Password) in .env."
                 )
             sender = os.getenv("SMTP_FROM", "").strip() or smtp_user or "noreply@orbit.local"
-            from_name = os.getenv("SMTP_FROM_NAME", "ORBIT").strip() or "ORBIT"
+            from_name = os.getenv("SMTP_FROM_NAME", "ORBIT Admin").strip() or "ORBIT Admin"
             domain = sender.split("@")[-1].rstrip(">") if "@" in sender else "orbit.local"
             request_id = secrets.token_hex(8)
             ts = datetime.now(timezone.utc).isoformat()
@@ -640,37 +640,41 @@ class AuthService:
         )
 
     def _send_verification_email(self, to_email: str, otp_code: str) -> None:
-        subject = "Verify your email for ORBIT"
+        subject = f"{otp_code} is your ORBIT verification code"
         body = (
-            "Welcome to ORBIT!\n\n"
-            f"Your email verification code is {otp_code}.\n"
-            "This code expires in 5 minutes.\n\n"
-            "Ignore this if you didn't sign up.\n"
+            "Hi,\n\n"
+            f"Your ORBIT verification code is: {otp_code}\n"
+            "It expires in 5 minutes and can be used only once.\n\n"
+            "If you did not ask for this code, you can ignore this email.\n\n"
+            "ORBIT\n"
         )
         html_body = (
             "<div style=\"font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;\">"
-            "<p>Welcome to ORBIT.</p>"
-            f"<p>Your email verification code is: <strong>{otp_code}</strong></p>"
-            "<p>This code expires in 5 minutes.</p>"
-            "<p style=\"color:#6b7280;font-size:12px;\">Ignore this if you didn't sign up.</p>"
+            "<p>Hi,</p>"
+            f"<p>Your ORBIT verification code is: {otp_code}<br/>"
+            "It expires in 5 minutes and can be used only once.</p>"
+            "<p>If you did not ask for this code, you can ignore this email.</p>"
+            "<p style=\"color:#6b7280;\">ORBIT</p>"
             "</div>"
         )
         self._send_email(to_email, subject, body, html_body, context_label="Verification email")
 
     def _send_login_otp_email(self, to_email: str, otp_code: str) -> None:
-        subject = "Your ORBIT login code"
+        subject = f"{otp_code} is your ORBIT login code"
         body = (
             "Hi,\n\n"
-            f"Your ORBIT login code is {otp_code}.\n"
-            "This code expires in 5 minutes.\n\n"
-            "If you didn't try to log in, you can safely ignore this email.\n"
+            f"Your ORBIT login code is: {otp_code}\n"
+            "It expires in 5 minutes and can be used only once.\n\n"
+            "If you did not ask for this code, you can ignore this email.\n\n"
+            "ORBIT\n"
         )
         html_body = (
             "<div style=\"font-family:Arial,sans-serif;font-size:14px;line-height:1.6;color:#111827;\">"
             "<p>Hi,</p>"
-            f"<p>Your ORBIT login code is: <strong>{otp_code}</strong></p>"
-            "<p>This code expires in 5 minutes.</p>"
-            "<p style=\"color:#6b7280;font-size:12px;\">If you didn't try to log in, you can safely ignore this email.</p>"
+            f"<p>Your ORBIT login code is: {otp_code}<br/>"
+            "It expires in 5 minutes and can be used only once.</p>"
+            "<p>If you did not ask for this code, you can ignore this email.</p>"
+            "<p style=\"color:#6b7280;\">ORBIT</p>"
             "</div>"
         )
         self._send_email(to_email, subject, body, html_body, context_label="Login OTP email")
