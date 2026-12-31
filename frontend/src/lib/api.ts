@@ -14,6 +14,15 @@ function resolveApiBase(): string {
 
 const API_BASE = resolveApiBase();
 
+const GET_CACHE_TTL_MS = 20_000;
+const getCache = new Map<string, { expiresAt: number; data: unknown }>();
+const inflightGets = new Map<string, Promise<unknown>>();
+
+export function invalidateApiCache(): void {
+  getCache.clear();
+  inflightGets.clear();
+}
+
 export interface OrbitSession {
   token: string;
   role: "admin" | "user" | "guest";
@@ -65,6 +74,7 @@ export function setStoredSession(session: OrbitSession): void {
 
 export function clearStoredSession(): void {
   if (typeof window === "undefined") return;
+  invalidateApiCache();
   const keysToRemove: string[] = [];
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
@@ -81,29 +91,62 @@ export function clearStoredSession(): void {
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const session = getStoredSession();
-  let res: Response;
-  try {
-    res = await fetch(`${API_BASE}${path}`, {
-      ...init,
-      headers: {
-        ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-        ...(session?.token ? { Authorization: `Bearer ${session.token}` } : {}),
-        ...(init?.headers || {})
-      },
-      cache: "no-store"
+  const method = (init?.method || "GET").toUpperCase();
+  const isGet = method === "GET";
+  const cacheableGet = isGet && !path.startsWith("/api/auth/me") && !path.startsWith("/api/voice/");
+  const cacheKey = `${session?.token || "anon"}:${path}`;
+
+  if (cacheableGet) {
+    const cached = getCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
+    }
+    const existingInflight = inflightGets.get(cacheKey);
+    if (existingInflight) {
+      return existingInflight as Promise<T>;
+    }
+  } else if (!isGet) {
+    invalidateApiCache();
+  }
+
+  const runFetch = async (): Promise<T> => {
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        headers: {
+          ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+          ...(session?.token ? { Authorization: `Bearer ${session.token}` } : {}),
+          ...(init?.headers || {})
+        },
+        cache: "no-store"
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Network error";
+      throw new Error(`Unable to reach ORBIT backend (${API_BASE}): ${msg}`);
+    }
+    if (res.status === 401 && (path === "/api/auth/me" || !path.startsWith("/api/auth/"))) {
+      clearStoredSession();
+    }
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`API ${res.status}: ${errText}`);
+    }
+    const data = (await res.json()) as T;
+    if (cacheableGet) {
+      getCache.set(cacheKey, { expiresAt: Date.now() + GET_CACHE_TTL_MS, data });
+    }
+    return data;
+  };
+
+  if (cacheableGet) {
+    const p = runFetch().finally(() => {
+      inflightGets.delete(cacheKey);
     });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "Network error";
-    throw new Error(`Unable to reach ORBIT backend (${API_BASE}): ${msg}`);
+    inflightGets.set(cacheKey, p);
+    return p;
   }
-  if (res.status === 401 && (path === "/api/auth/me" || !path.startsWith("/api/auth/"))) {
-    clearStoredSession();
-  }
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`API ${res.status}: ${errText}`);
-  }
-  return res.json() as Promise<T>;
+  return runFetch();
 }
 
 export const api = {

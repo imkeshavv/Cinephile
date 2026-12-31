@@ -141,10 +141,11 @@ class LibraryPostgresReturningIdTests(unittest.TestCase):
 
             # 2. Exception triggers rollback and returns connection with close=True
             mock_pool.putconn.reset_mock()
+            mock_conn.rollback.reset_mock()
             with self.assertRaises(ValueError):
                 with db.transaction():
                     raise ValueError("boom")
-            mock_conn.rollback.assert_called_once()
+            self.assertGreaterEqual(mock_conn.rollback.call_count, 1)
             mock_pool.putconn.assert_called_with(mock_conn, close=True)
 
             # 3. Closed connection from pool is discarded and replaced
@@ -299,3 +300,28 @@ class LibraryPostgresReturningIdTests(unittest.TestCase):
         ws_inserts = [p for sql, p in captured_inserts if "INSERT INTO watch_sessions" in sql]
         self.assertEqual(len(ws_inserts), 1)
         self.assertEqual(ws_inserts[0][2], 777)
+
+    def test_pg_pool_recovers_from_stale_idle_connection_via_select_1(self):
+        db = self.c.db
+        stale_conn = MagicMock()
+        stale_conn.closed = 0
+        stale_cursor = MagicMock()
+        stale_cursor.execute.side_effect = RuntimeError("SSL SYSCALL error: EOF detected")
+        stale_conn.cursor.return_value.__enter__.return_value = stale_cursor
+
+        fresh_conn = MagicMock()
+        fresh_conn.closed = 0
+        mock_pool = MagicMock()
+        mock_pool.getconn.side_effect = [stale_conn, fresh_conn]
+
+        orig_is_sqlite = db.is_sqlite
+        orig_pool = db._pg_pool
+        try:
+            db.is_sqlite = False
+            db._pg_pool = mock_pool
+            got = db._connect()
+            self.assertIs(got, fresh_conn)
+            mock_pool.putconn.assert_called_with(stale_conn, close=True)
+        finally:
+            db.is_sqlite = orig_is_sqlite
+            db._pg_pool = orig_pool

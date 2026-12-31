@@ -86,17 +86,21 @@ export default function MovieDetailPage({ idProp }: { idProp?: string }) {
   if (!movie) return <div className="text-xs text-[#9ca3af]">Loading movie details...</div>;
 
   const markWatched = async (confirmRewatch = false) => {
-    const res = await api.recordSession({
-      title_id: movie.id,
-      complete_event: true,
-      confirm_rewatch: confirmRewatch
-    });
-    if (res.status === "needs_rewatch_confirmation") {
-      setRewatchPrompt(res.message);
-      return;
+    try {
+      const res = await api.recordSession({
+        title_id: movie.id,
+        complete_event: true,
+        confirm_rewatch: confirmRewatch
+      });
+      if (res.status === "needs_rewatch_confirmation") {
+        setRewatchPrompt(res.message);
+        return;
+      }
+      setRewatchPrompt(null);
+      await load();
+    } catch (err: any) {
+      setNotFoundError(err?.message || "Failed to mark movie as watched.");
     }
-    setRewatchPrompt(null);
-    await load();
   };
 
   const logPartial = async (e: React.FormEvent) => {

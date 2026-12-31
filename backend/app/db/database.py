@@ -101,6 +101,13 @@ class DatabaseManager:
         if getattr(conn, "closed", 0):
             pool.putconn(conn, close=True)
             conn = pool.getconn()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            conn.rollback()
+        except Exception:
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
         return conn
 
     def close_pool(self) -> None:

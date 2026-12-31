@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+logger = logging.getLogger("orbit.history")
 
 from app.db.database import DatabaseManager, json_loads_safe
 from app.services.rewatch_manager import RewatchManager
@@ -40,6 +43,46 @@ class HistoryManager:
         source: str = "manual",
         user_id: int | None = None,
     ) -> dict[str, Any]:
+        try:
+            return self._record_session_impl(
+                title_id=title_id,
+                watched_at=watched_at,
+                started_at=started_at,
+                ended_at=ended_at,
+                actual_minutes_watched=actual_minutes_watched,
+                actual_seconds_watched=actual_seconds_watched,
+                episode_ids=episode_ids,
+                is_partial=is_partial,
+                complete_event=complete_event,
+                confirm_rewatch=confirm_rewatch,
+                is_historical_import=is_historical_import,
+                notes=notes,
+                source=source,
+                user_id=user_id,
+            )
+        except ValueError:
+            raise
+        except Exception:
+            logger.exception("[ORBIT:HISTORY] record_session failed title_id=%s", title_id)
+            raise
+
+    def _record_session_impl(
+        self,
+        title_id: int,
+        watched_at: str | None = None,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+        actual_minutes_watched: int | None = None,
+        actual_seconds_watched: int | None = None,
+        episode_ids: list[int] | None = None,
+        is_partial: bool = False,
+        complete_event: bool = False,
+        confirm_rewatch: bool = False,
+        is_historical_import: bool = False,
+        notes: str | None = None,
+        source: str = "manual",
+        user_id: int | None = None,
+    ) -> dict[str, Any]:
         ts = watched_at or datetime.now(timezone.utc).isoformat()
         episode_ids = episode_ids or []
 
@@ -48,6 +91,13 @@ class HistoryManager:
             title = self.db.fetchone(conn, "SELECT * FROM titles WHERE id = ?", (title_id,))
             if not title:
                 raise ValueError(f"Title {title_id} not found")
+            logger.info(
+                "[ORBIT:HISTORY] record_session start title_id=%s media_type=%s is_partial=%s episodes=%s",
+                title_id,
+                title.get("media_type"),
+                is_partial,
+                len(episode_ids),
+            )
 
             dedupe_raw = f"{uid}|{title_id}|{ts[:16]}|{actual_minutes_watched}|{sorted(episode_ids)}|{source}"
             dedupe_hash = hashlib.sha256(dedupe_raw.encode("utf-8")).hexdigest()[:32]
@@ -234,6 +284,12 @@ class HistoryManager:
 
             session_row = self.db.fetchone(conn, "SELECT * FROM watch_sessions WHERE id = ?", (session_id,))
             event_row = self.db.fetchone(conn, "SELECT * FROM viewing_events WHERE id = ?", (event_id,))
+            logger.info(
+                "[ORBIT:HISTORY] record_session committed title_id=%s event_id=%s session_id=%s",
+                title_id,
+                event_id,
+                session_id,
+            )
 
         return {
             "status": "recorded",
