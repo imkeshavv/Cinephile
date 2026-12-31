@@ -14,7 +14,31 @@ def _translate_sqlite_to_postgres(sql: str) -> str:
     pg_sql = sql.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY")
     pg_sql = pg_sql.replace("DEFAULT (datetime('now'))", "DEFAULT CURRENT_TIMESTAMP")
     pg_sql = re.sub(r"\bREAL\b", "DOUBLE PRECISION", pg_sql)
+    pg_sql = re.sub(
+        r"(?i)\bALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(?!IF\s+NOT\s+EXISTS\b)",
+        r"ALTER TABLE \1 ADD COLUMN IF NOT EXISTS ",
+        pg_sql,
+    )
     return pg_sql
+
+
+def _exec_sqlite_migration(conn: sqlite3.Connection, sql_text: str) -> None:
+    """Execute a migration script on SQLite, skipping ADD COLUMN if the column already exists."""
+    statements = [s.strip() for s in sql_text.split(";") if s.strip()]
+    add_col_re = re.compile(
+        r"^(?:--[^\n]*\n\s*)*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)\b",
+        re.IGNORECASE,
+    )
+    for stmt in statements:
+        m = add_col_re.match(stmt)
+        if m:
+            table_name, col_name = m.group(1), m.group(2)
+            existing_cols = {
+                row[1] for row in conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+            }
+            if col_name in existing_cols:
+                continue
+        conn.execute(stmt)
 
 
 def run_migrations(database_url: str | None = None) -> list[str]:
@@ -41,7 +65,7 @@ def run_migrations(database_url: str | None = None) -> list[str]:
                 version = sql_file.name
                 if version in existing:
                     continue
-                conn.executescript(sql_file.read_text(encoding="utf-8"))
+                _exec_sqlite_migration(conn, sql_file.read_text(encoding="utf-8"))
                 conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (version,))
                 conn.commit()
                 applied.append(version)
