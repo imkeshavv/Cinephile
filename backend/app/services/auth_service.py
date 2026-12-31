@@ -125,12 +125,11 @@ class AuthService:
                 )
                 uid = existing["id"]
             else:
-                cur = self.db.execute(
+                uid = self.db.insert_returning_id(
                     conn,
                     "INSERT INTO users (username, display_name, role, password_hash) VALUES (?, ?, 'admin', ?)",
                     (username.strip(), display_name.strip() or "Boss", pw_hash),
                 )
-                uid = int(cur.lastrowid)
         token = self._issue_token({"sub": str(uid), "role": "admin", "display_name": display_name.strip() or "Boss"})
         self.log_audit(uid, "admin", display_name.strip() or "Boss", "admin_setup")
         return {"access_token": token, "token_type": "bearer", "role": "admin", "display_name": display_name.strip() or "Boss"}
@@ -324,13 +323,12 @@ class AuthService:
                 raise ValueError("Email address is already registered.")
 
             self.db.execute(conn, "UPDATE email_otp_verifications SET used_at = ? WHERE id = ?", (now_iso, row["id"]))
-            cur = self.db.execute(
+            uid = self.db.insert_returning_id(
                 conn,
                 "INSERT INTO users (username, display_name, email, role, password_hash, is_active, is_email_verified, email_verified_at, subscription_status) "
                 "VALUES (?, ?, ?, 'user', ?, 1, 1, ?, 'inactive')",
                 (row["username"], row["display_name"], em, row["password_hash"], now_iso),
             )
-            uid = int(cur.lastrowid)
             self.db.execute(conn, "INSERT OR IGNORE INTO export_preferences (user_id) VALUES (?)", (uid,))
             dname = row["display_name"]
 

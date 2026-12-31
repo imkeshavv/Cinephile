@@ -84,13 +84,30 @@ class DatabaseManager:
     def _adapt_sql(self, sql: str) -> str:
         if self.is_sqlite:
             return sql
-        return sql.replace("?", "%s").replace("INSERT OR IGNORE", "INSERT")
+        adapted = sql.replace("?", "%s").replace("datetime('now')", "CURRENT_TIMESTAMP")
+        if "INSERT OR IGNORE" in adapted:
+            adapted = adapted.replace("INSERT OR IGNORE", "INSERT")
+            if "ON CONFLICT" not in adapted.upper():
+                adapted = adapted.rstrip().rstrip(";") + " ON CONFLICT DO NOTHING"
+        return adapted
 
     def execute(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> Any:
         adapted = self._adapt_sql(sql)
         cur = conn.cursor()
         cur.execute(adapted, params)
         return cur
+
+    def insert_returning_id(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> int:
+        if self.is_sqlite:
+            cur = self.execute(conn, sql, params)
+            return int(cur.lastrowid)
+        sql_with_ret = sql.rstrip().rstrip(";")
+        if "RETURNING " not in sql_with_ret.upper():
+            sql_with_ret = f"{sql_with_ret} RETURNING id"
+        row = self.fetchone(conn, sql_with_ret, params)
+        if not row:
+            raise RuntimeError("INSERT did not return an id.")
+        return int(row["id"])
 
     def fetchone(self, conn: Any, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
         cur = self.execute(conn, sql, params)
@@ -104,12 +121,11 @@ class DatabaseManager:
     def get_default_user_id(self, conn: Any) -> int:
         row = self.fetchone(conn, "SELECT id FROM users ORDER BY id ASC LIMIT 1")
         if not row:
-            cur = self.execute(
+            return self.insert_returning_id(
                 conn,
                 "INSERT INTO users (username, display_name, region) VALUES (?, ?, ?)",
                 ("cinephile", "Cinephile", "IN"),
             )
-            return int(cur.lastrowid)
         return int(row["id"])
 
 
