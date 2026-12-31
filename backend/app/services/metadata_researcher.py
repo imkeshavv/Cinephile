@@ -20,15 +20,18 @@ class MetadataResearcher:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.timeout = max(20.0, settings.metadata_request_timeout)
+        self._client = httpx.Client(timeout=self.timeout, follow_redirects=True)
+
+    def close(self) -> None:
+        self._client.close()
 
     def _get_with_retry(self, url: str, params: dict[str, Any], headers: dict[str, str] | None = None, attempts: int = 3) -> httpx.Response:
         last_exc: Exception | None = None
         for idx in range(attempts):
             try:
-                with httpx.Client(timeout=self.timeout, follow_redirects=True) as client:
-                    resp = client.get(url, params=params, headers=headers)
-                    resp.raise_for_status()
-                    return resp
+                resp = self._client.get(url, params=params, headers=headers)
+                resp.raise_for_status()
+                return resp
             except Exception as exc:
                 last_exc = exc
                 if idx < attempts - 1:

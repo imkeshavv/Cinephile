@@ -44,6 +44,26 @@ class TasteAnalyzer:
             storytelling_counts: Counter[str] = Counter()
             movie_runtimes: list[int] = []
 
+            watched_ids = [row["id"] for row in watched_rows]
+            genres_by_tid: dict[int, list[str]] = {tid: [] for tid in watched_ids}
+            credits_by_tid: dict[int, list[dict[str, Any]]] = {tid: [] for tid in watched_ids}
+            if watched_ids:
+                placeholders = ",".join("?" for _ in watched_ids)
+                for g in self.db.fetchall(
+                    conn,
+                    f"SELECT tg.title_id, g.name FROM genres g "
+                    f"JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id IN ({placeholders})",
+                    tuple(watched_ids),
+                ):
+                    genres_by_tid[g["title_id"]].append(g["name"])
+                for c in self.db.fetchall(
+                    conn,
+                    f"SELECT tc.title_id, p.name, tc.role_type FROM people p "
+                    f"JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id IN ({placeholders})",
+                    tuple(watched_ids),
+                ):
+                    credits_by_tid[c["title_id"]].append(c)
+
             for row in watched_rows:
                 tid = row["id"]
                 rating = row.get("rating")
@@ -52,9 +72,10 @@ class TasteAnalyzer:
                     decade_counts[decade] += 1
                 if row["media_type"] == "movie" and row.get("official_runtime_minutes"):
                     movie_runtimes.append(int(row["official_runtime_minutes"]))
-                for lang in json_loads_safe(row.get("languages_json"), []):
+                langs = json_loads_safe(row.get("languages_json"), [])
+                for lang in langs:
                     language_counts[lang] += 1
-                if not json_loads_safe(row.get("languages_json"), []) and row.get("original_language"):
+                if not langs and row.get("original_language"):
                     language_counts[row["original_language"]] += 1
                 for ctry in json_loads_safe(row.get("countries_json"), []):
                     country_counts[ctry] += 1
@@ -63,23 +84,12 @@ class TasteAnalyzer:
                 for st in json_loads_safe(row.get("storytelling_tags_json"), []):
                     storytelling_counts[st] += 1
 
-                genres = self.db.fetchall(
-                    conn,
-                    "SELECT g.name FROM genres g JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id = ?",
-                    (tid,),
-                )
-                for g in genres:
-                    gname = g["name"]
+                for gname in genres_by_tid.get(tid, []):
                     genre_counts[gname] += 1
                     if rating is not None:
                         genre_ratings[gname].append(float(rating))
 
-                credits = self.db.fetchall(
-                    conn,
-                    "SELECT p.name, tc.role_type FROM people p JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id = ?",
-                    (tid,),
-                )
-                for c in credits:
+                for c in credits_by_tid.get(tid, []):
                     if c["role_type"] == "director":
                         director_counts[c["name"]] += 1
                         director_titles[c["name"]].append(row["title"])

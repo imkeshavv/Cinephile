@@ -11,7 +11,23 @@ export default function StatisticsPage() {
   }, []);
 
   if (error) return <div className="text-xs text-rose-400">{error}</div>;
-  if (!data) return <div className="text-xs text-[#9ca3af]">Loading cinema analytics...</div>;
+  if (!data) {
+    return (
+      <div className="space-y-4 animate-pulse">
+        <div className="h-6 w-40 rounded bg-slate-800/60" />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="h-16 rounded bg-slate-800/50" />
+          <div className="h-16 rounded bg-slate-800/50" />
+          <div className="h-16 rounded bg-slate-800/50" />
+          <div className="h-16 rounded bg-slate-800/50" />
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="h-44 rounded bg-slate-800/40" />
+          <div className="h-44 rounded bg-slate-800/40" />
+        </div>
+      </div>
+    );
+  }
   const k = data.kpis;
   return (
     <div className="space-y-4">

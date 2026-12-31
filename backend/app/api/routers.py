@@ -555,7 +555,7 @@ def get_dashboard(request: Request):
     watchlist = c.library.list_library(watchlist_only=True, page_size=12, user_id=uid)["items"]
     recent_history = c.history.list_history(limit=12, user_id=uid)
     dna = c.taste.compute_cinema_dna(user_id=uid, persist=False)
-    recs = c.recommender.generate_recommendations(limit=8, allow_internet=False, user_id=uid)["recommendations"]
+    recs = c.recommender.generate_recommendations(limit=8, allow_internet=False, user_id=uid, precomputed_dna=dna)["recommendations"]
     agent_status = c.agent.get_status(user_id=uid)
     recent_agent = c.permissions.list_actions(limit=8, user_id=uid)
 

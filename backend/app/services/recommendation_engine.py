@@ -33,8 +33,9 @@ class RecommendationEngine:
         limit: int = 20,
         user_id: int | None = None,
         allow_internet: bool = True,
+        precomputed_dna: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        dna = self.taste_analyzer.compute_cinema_dna(user_id=user_id, persist=True)
+        dna = precomputed_dna if precomputed_dna is not None else self.taste_analyzer.compute_cinema_dna(user_id=user_id, persist=True)
         strong_genres = {g["genre"].lower(): g["watch_count"] for g in dna["frequently_watched_genres"]}
         high_rated_genres = {g["genre"].lower(): g["avg_rating"] for g in dna["highly_rated_genres"]}
         fav_directors = {d["name"].lower(): d for d in dna["favorite_directors"]}
@@ -72,7 +73,7 @@ class RecommendationEngine:
             )
             feedback_map: dict[int, str] = {int(f["title_id"]): f["feedback_type"] for f in feedback_rows}
 
-            results: list[dict[str, Any]] = []
+            filtered_candidates: list[dict[str, Any]] = []
             for cand in candidates:
                 tid = cand["id"]
                 status = cand["status"]
@@ -83,38 +84,58 @@ class RecommendationEngine:
                     continue
                 if media_type_filter and cand.get("media_type") != media_type_filter:
                     continue
+                filtered_candidates.append(cand)
 
-                c_genres = [
-                    r["name"]
-                    for r in self.db.fetchall(
-                        conn,
-                        "SELECT g.name FROM genres g JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id = ?",
-                        (tid,),
-                    )
-                ]
+            cand_ids = [c["id"] for c in filtered_candidates]
+            genres_by_tid: dict[int, list[str]] = {tid: [] for tid in cand_ids}
+            directors_by_tid: dict[int, list[str]] = {tid: [] for tid in cand_ids}
+            related_by_tid: dict[int, list[str]] = {tid: [] for tid in cand_ids}
+            if cand_ids:
+                placeholders = ",".join("?" for _ in cand_ids)
+                for r in self.db.fetchall(
+                    conn,
+                    f"SELECT tg.title_id, g.name FROM genres g "
+                    f"JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id IN ({placeholders})",
+                    tuple(cand_ids),
+                ):
+                    genres_by_tid[r["title_id"]].append(r["name"])
+                for r in self.db.fetchall(
+                    conn,
+                    f"SELECT tc.title_id, p.name FROM people p "
+                    f"JOIN title_credits tc ON tc.person_id = p.id "
+                    f"WHERE tc.title_id IN ({placeholders}) AND tc.role_type = 'director'",
+                    tuple(cand_ids),
+                ):
+                    directors_by_tid[r["title_id"]].append(r["name"])
+                for r in self.db.fetchall(
+                    conn,
+                    f"""
+                    SELECT r.source_title_id, r.target_title_id, ts.title AS source_title, tt.title AS target_title
+                    FROM title_relationships r
+                    JOIN titles ts ON ts.id = r.source_title_id
+                    JOIN titles tt ON tt.id = r.target_title_id
+                    WHERE r.source_title_id IN ({placeholders}) OR r.target_title_id IN ({placeholders})
+                    """,
+                    tuple(cand_ids + cand_ids),
+                ):
+                    src_id, tgt_id = r["source_title_id"], r["target_title_id"]
+                    if src_id in related_by_tid and tgt_id != src_id:
+                        related_by_tid[src_id].append(r["target_title"])
+                    if tgt_id in related_by_tid and src_id != tgt_id:
+                        related_by_tid[tgt_id].append(r["source_title"])
+
+            results: list[dict[str, Any]] = []
+            for cand in filtered_candidates:
+                tid = cand["id"]
+                status = cand["status"]
+                fb = feedback_map.get(tid)
+                c_genres = genres_by_tid.get(tid, [])
                 if genre_filter and genre_filter.lower() not in [g.lower() for g in c_genres]:
                     continue
 
-                c_directors = [
-                    r["name"]
-                    for r in self.db.fetchall(
-                        conn,
-                        "SELECT p.name FROM people p JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id = ? AND tc.role_type = 'director'",
-                        (tid,),
-                    )
-                ]
+                c_directors = directors_by_tid.get(tid, [])
                 c_themes = json_loads_safe(cand.get("themes_json"), [])
-
-                related_fav = self.db.fetchall(
-                    conn,
-                    """
-                    SELECT t.title FROM title_relationships r
-                    JOIN titles t ON (t.id = r.source_title_id OR t.id = r.target_title_id)
-                    WHERE (r.source_title_id = ? OR r.target_title_id = ?) AND t.id != ?
-                    """,
-                    (tid, tid, tid),
-                )
-                related_fav_names = [r["title"] for r in related_fav]
+                related_fav_names = related_by_tid.get(tid, [])
 
                 genre_overlap = [g for g in c_genres if g.lower() in strong_genres or g.lower() in high_rated_genres]
                 dir_overlap = [d for d in c_directors if d.lower() in fav_directors]

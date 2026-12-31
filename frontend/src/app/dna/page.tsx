@@ -9,7 +9,19 @@ export default function CinemaDnaPage() {
     api.getCinemaDna().then(setDna);
   }, []);
 
-  if (!dna) return <div className="text-xs text-[#9ca3af]">Computing Cinema DNA...</div>;
+  if (!dna) {
+    return (
+      <div className="space-y-4 animate-pulse">
+        <div className="h-10 w-64 rounded bg-slate-800/60" />
+        <div className="h-24 rounded bg-slate-800/50" />
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="h-20 rounded bg-slate-800/40" />
+          <div className="h-20 rounded bg-slate-800/40" />
+          <div className="h-20 rounded bg-slate-800/40" />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
