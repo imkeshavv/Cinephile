@@ -33,12 +33,11 @@ class ConversationContextService:
         """Create a brand new conversation ID in agent_conversations without altering library/history."""
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
-            cur = self.db.execute(
+            new_id = self.db.insert_returning_id(
                 conn,
                 "INSERT INTO agent_conversations (user_id, title, messages_json) VALUES (?, ?, ?)",
                 (uid, title, json.dumps([])),
             )
-            new_id = int(cur.lastrowid)
         self.clear_context(None)
         self.active_conversation_id = new_id
         return new_id

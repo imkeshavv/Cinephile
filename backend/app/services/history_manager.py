@@ -115,7 +115,7 @@ class HistoryManager:
                 is_rewatch = (prior_completed > 0) and (not is_historical_import or confirm_rewatch)
                 event_num = prior_completed + 1
                 rewatch_num = prior_completed if is_rewatch else 0
-                cur = self.db.execute(
+                event_id = self.db.insert_returning_id(
                     conn,
                     """
                     INSERT INTO viewing_events (
@@ -125,7 +125,6 @@ class HistoryManager:
                     """,
                     (uid, title_id, event_num, 1 if is_rewatch else 0, rewatch_num, ts, actual_minutes_watched, actual_seconds_watched, notes, source),
                 )
-                event_id = int(cur.lastrowid)
                 new_total_minutes = int(actual_minutes_watched)
                 new_total_seconds = int(actual_seconds_watched)
 
@@ -175,7 +174,7 @@ class HistoryManager:
                     completion_pct = 100.0
                     should_complete = True
 
-            s_cur = self.db.execute(
+            session_id = self.db.insert_returning_id(
                 conn,
                 """
                 INSERT INTO watch_sessions (
@@ -203,7 +202,6 @@ class HistoryManager:
                     dedupe_hash,
                 ),
             )
-            session_id = int(s_cur.lastrowid)
 
             new_event_status = "completed" if should_complete else "in_progress"
             completed_ts = ts if should_complete else None

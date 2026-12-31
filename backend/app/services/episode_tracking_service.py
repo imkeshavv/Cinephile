@@ -80,7 +80,7 @@ class EpisodeTrackingService:
                 eps = s.get("episodes") or []
                 if snum not in existing_seasons:
                     default_status = "pending" if snum in released_numbers else ("special" if snum == 0 else "upcoming")
-                    cur = self.db.execute(
+                    season_id = self.db.insert_returning_id(
                         conn,
                         """
                         INSERT INTO seasons (title_id, season_number, name, overview, air_date, poster_url, episode_count, watch_status)
@@ -88,7 +88,6 @@ class EpisodeTrackingService:
                         """,
                         (title_id, snum, s.get("name") or f"Season {snum}", s.get("overview"), s.get("air_date"), s.get("poster_url"), len(eps), default_status),
                     )
-                    season_id = int(cur.lastrowid)
                     if snum in released_numbers:
                         new_released.append(snum)
                     elif snum > 0:

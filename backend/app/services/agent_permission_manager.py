@@ -38,7 +38,7 @@ class AgentPermissionManager:
         token = secrets.token_hex(12) if requires_confirmation and status == "pending_confirmation" else None
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
-            cur = self.db.execute(
+            action_id = self.db.insert_returning_id(
                 conn,
                 """
                 INSERT INTO agent_actions (
@@ -59,7 +59,7 @@ class AgentPermissionManager:
                     result_summary,
                 ),
             )
-            row = self.db.fetchone(conn, "SELECT * FROM agent_actions WHERE id = ?", (cur.lastrowid,))
+            row = self.db.fetchone(conn, "SELECT * FROM agent_actions WHERE id = ?", (action_id,))
         return row or {}
 
     def get_pending_action(self, confirmation_token: str) -> dict[str, Any] | None:

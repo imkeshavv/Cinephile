@@ -196,3 +196,106 @@ class LibraryPostgresReturningIdTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
             results = list(ex.map(read_once, range(12)))
         self.assertEqual(results, [1] * 12)
+
+    def test_record_watch_sessions_viewing_event_fk_and_rollback(self):
+        from fastapi.testclient import TestClient
+
+        client = TestClient(self.app)
+        created = self.c.library.create_title(
+            {
+                "media_type": "movie",
+                "title": "Dune",
+                "release_year": 2021,
+                "official_runtime_minutes": 155,
+            }
+        )
+        tid = created["title"]["id"]
+
+        # 1. Record two watch sessions via POST /api/history/sessions
+        r1 = client.post(
+            "/api/history/sessions",
+            json={"title_id": tid, "watched_at": "2026-01-01T20:00:00Z", "actual_minutes_watched": 155},
+        )
+        self.assertEqual(r1.status_code, 200)
+        s1 = r1.json()["session"]
+        self.assertGreater(s1["id"], 0)
+        self.assertGreater(s1["viewing_event_id"], 0)
+
+        r2 = client.post(
+            "/api/history/sessions",
+            json={"title_id": tid, "watched_at": "2026-02-01T20:00:00Z", "actual_minutes_watched": 155, "confirm_rewatch": True},
+        )
+        self.assertEqual(r2.status_code, 200)
+        s2 = r2.json()["session"]
+        self.assertGreater(s2["id"], s1["id"])
+        self.assertGreater(s2["viewing_event_id"], s1["viewing_event_id"])
+
+        with self.c.db.transaction() as conn:
+            events = self.c.db.fetchall(conn, "SELECT id FROM viewing_events WHERE title_id = ? ORDER BY id ASC", (tid,))
+            self.assertEqual([e["id"] for e in events], [s1["viewing_event_id"], s2["viewing_event_id"]])
+
+        # 2. Rollback when watch_sessions insert fails after viewing_events insert
+        with self.c.db.transaction() as conn:
+            before_events = len(self.c.db.fetchall(conn, "SELECT id FROM viewing_events WHERE title_id = ?", (tid,)))
+
+        orig_insert = self.c.db.insert_returning_id
+
+        def fail_on_watch_sessions(conn, sql, params=()):
+            if "INSERT INTO watch_sessions" in sql:
+                raise RuntimeError("simulated watch_sessions failure")
+            return orig_insert(conn, sql, params)
+
+        with patch.object(self.c.db, "insert_returning_id", side_effect=fail_on_watch_sessions):
+            with self.assertRaises(RuntimeError):
+                self.c.history.record_session(tid, watched_at="2026-03-01T20:00:00Z", actual_minutes_watched=60, confirm_rewatch=True)
+
+        with self.c.db.transaction() as conn:
+            after_events = len(self.c.db.fetchall(conn, "SELECT id FROM viewing_events WHERE title_id = ?", (tid,)))
+        self.assertEqual(after_events, before_events)
+
+    def test_record_session_postgresql_returning_id_uses_event_id_not_zero(self):
+        orig_is_sqlite = self.c.db.is_sqlite
+        created = self.c.library.create_title({"media_type": "movie", "title": "Arrival", "release_year": 2016, "official_runtime_minutes": 116})
+        tid = created["title"]["id"]
+
+        captured_inserts: list[tuple[str, tuple]] = []
+
+        def fake_insert_returning_id(conn, sql, params=()):
+            captured_inserts.append((sql, params))
+            if "INSERT INTO viewing_events" in sql:
+                return 777
+            if "INSERT INTO watch_sessions" in sql:
+                return 888
+            return 999
+
+        with self.c.db.transaction() as conn:
+            title_row = self.c.db.fetchone(conn, "SELECT * FROM titles WHERE id = ?", (tid,))
+
+        orig_pool = self.c.db._pg_pool
+        mock_conn = MagicMock()
+        mock_conn.closed = 0
+        mock_pool = MagicMock()
+        mock_pool.getconn.return_value = mock_conn
+        try:
+            self.c.db.is_sqlite = False
+            self.c.db._pg_pool = mock_pool
+            with patch.object(self.c.db, "insert_returning_id", side_effect=fake_insert_returning_id), \
+                 patch.object(self.c.db, "fetchone", side_effect=[
+                     title_row,  # title lookup
+                     None,       # dedupe check
+                     None,       # active_event
+                     {"cnt": 0}, # prior_completed
+                     {"id": 888, "viewing_event_id": 777, "episodes_watched_count": 0},  # final session fetch
+                     {"id": 777, "status": "completed"},  # final event fetch
+                 ]), \
+                 patch.object(self.c.db, "execute", return_value=MagicMock()), \
+                 patch.object(self.c.rewatch, "finalize_event_rewatch_if_applicable", return_value=None):
+                res = self.c.history.record_session(tid, watched_at="2026-04-01T20:00:00Z", actual_minutes_watched=116, user_id=1)
+        finally:
+            self.c.db.is_sqlite = orig_is_sqlite
+            self.c.db._pg_pool = orig_pool
+
+        self.assertEqual(res["session"]["viewing_event_id"], 777)
+        ws_inserts = [p for sql, p in captured_inserts if "INSERT INTO watch_sessions" in sql]
+        self.assertEqual(len(ws_inserts), 1)
+        self.assertEqual(ws_inserts[0][2], 777)

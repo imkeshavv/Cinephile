@@ -96,7 +96,7 @@ class RewatchManager:
             return None
 
         ts = completed_at or datetime.now(timezone.utc).isoformat()
-        cur = self.db.execute(
+        rewatch_id = self.db.insert_returning_id(
             conn,
             """
             INSERT INTO rewatch_records (user_id, title_id, scope_type, season_id, episode_id, viewing_event_id, rewatch_number, completed_at, notes)
@@ -104,7 +104,7 @@ class RewatchManager:
             """,
             (uid, title_id, scope_type, season_id, episode_id, viewing_event_id, event["rewatch_number"], ts, notes),
         )
-        return self.db.fetchone(conn, "SELECT * FROM rewatch_records WHERE id = ?", (cur.lastrowid,))
+        return self.db.fetchone(conn, "SELECT * FROM rewatch_records WHERE id = ?", (rewatch_id,))
 
     def most_rewatched(self, limit: int = 10, user_id: int | None = None) -> list[dict[str, Any]]:
         with self.db.transaction() as conn:

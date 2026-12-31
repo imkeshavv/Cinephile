@@ -389,12 +389,11 @@ class CinephileAgent:
                 {"role": "user", "content": user_msg, "timestamp": now},
                 {"role": "assistant", "content": assistant_msg, "timestamp": now},
             ]
-            cur = self.db.execute(
+            return self.db.insert_returning_id(
                 conn,
                 "INSERT INTO agent_conversations (user_id, title, messages_json) VALUES (?, ?, ?)",
                 (uid, user_msg[:60], json.dumps(msgs)),
             )
-            return int(cur.lastrowid)
 
     def _load_conversation_history(self, conversation_id: int | None, limit: int = 8) -> list[dict[str, str]]:
         if not conversation_id:

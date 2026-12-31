@@ -357,7 +357,7 @@ class PDFReportGenerator:
                 "include_private_notes": include_private_notes,
                 "include_episode_details": include_episode_details,
             }
-            cur = self.db.execute(
+            export_id = self.db.insert_returning_id(
                 conn,
                 """
                 INSERT INTO pdf_exports (user_id, report_type, title, file_path, page_size, filters_json, options_json, item_count, file_size_bytes)
@@ -368,7 +368,6 @@ class PDFReportGenerator:
                     json.dumps(filters_meta), json.dumps(options_meta), len(enriched), size_bytes,
                 ),
             )
-            export_id = int(cur.lastrowid)
             record = self.db.fetchone(conn, "SELECT * FROM pdf_exports WHERE id = ?", (export_id,))
 
         return {
