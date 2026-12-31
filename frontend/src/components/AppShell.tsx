@@ -1,10 +1,14 @@
 "use client";
 import React, { useEffect, useState } from "react";
+import dynamic from "next/dynamic";
 import { Sidebar } from "./Sidebar";
 import { Topbar } from "./Topbar";
-import { VoiceAssistant } from "./VoiceAssistant";
 import { WelcomeGate } from "./WelcomeGate";
 import { api, clearStoredSession, getStoredSession, OrbitSession } from "@/lib/api";
+
+const VoiceAssistant = dynamic(() => import("./VoiceAssistant").then((m) => m.VoiceAssistant), {
+  ssr: false,
+});
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);

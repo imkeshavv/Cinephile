@@ -43,6 +43,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         yield
         container.voice.shutdown()
         await container.ws.close_all()
+        container.db.close_pool()
 
     app = FastAPI(
         title="ORBIT — Personal Cinema AI OS",

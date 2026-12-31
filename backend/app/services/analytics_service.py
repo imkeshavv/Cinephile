@@ -41,7 +41,9 @@ class AnalyticsService:
                 sess_params.append(str(year))
 
             sessions = self.db.fetchall(
-                conn, f"SELECT * FROM watch_sessions WHERE {sess_where} ORDER BY watched_at ASC", tuple(sess_params)
+                conn,
+                f"SELECT watched_at, actual_minutes_watched FROM watch_sessions WHERE {sess_where} ORDER BY watched_at ASC",
+                tuple(sess_params),
             )
             total_actual_minutes = sum(int(s.get("actual_minutes_watched") or 0) for s in sessions)
             total_sessions = len(sessions)
@@ -94,6 +96,26 @@ class AnalyticsService:
             director_counts: Counter[str] = Counter()
             actor_counts: Counter[str] = Counter()
 
+            watched_ids = [wt["id"] for wt in watched_titles]
+            genres_by_tid: dict[int, list[str]] = {tid: [] for tid in watched_ids}
+            credits_by_tid: dict[int, list[dict[str, Any]]] = {tid: [] for tid in watched_ids}
+            if watched_ids:
+                placeholders = ",".join("?" for _ in watched_ids)
+                for g in self.db.fetchall(
+                    conn,
+                    f"SELECT tg.title_id, g.name FROM genres g "
+                    f"JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id IN ({placeholders})",
+                    tuple(watched_ids),
+                ):
+                    genres_by_tid[g["title_id"]].append(g["name"])
+                for cr in self.db.fetchall(
+                    conn,
+                    f"SELECT tc.title_id, p.name, tc.role_type FROM people p "
+                    f"JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id IN ({placeholders})",
+                    tuple(watched_ids),
+                ):
+                    credits_by_tid[cr["title_id"]].append(cr)
+
             for wt in watched_titles:
                 tid = wt["id"]
                 if wt.get("release_year"):
@@ -106,20 +128,12 @@ class AnalyticsService:
                     bucket = str(int(round(float(wt["rating"]))))
                     rating_dist[bucket] += 1
 
-                for g in self.db.fetchall(
-                    conn,
-                    "SELECT g.name FROM genres g JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id = ?",
-                    (tid,),
-                ):
-                    genre_counts[g["name"]] += 1
+                for gname in genres_by_tid.get(tid, []):
+                    genre_counts[gname] += 1
                     if wt.get("rating") is not None:
-                        genre_ratings[g["name"]].append(float(wt["rating"]))
+                        genre_ratings[gname].append(float(wt["rating"]))
 
-                for cr in self.db.fetchall(
-                    conn,
-                    "SELECT p.name, tc.role_type FROM people p JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id = ?",
-                    (tid,),
-                ):
+                for cr in credits_by_tid.get(tid, []):
                     if cr["role_type"] == "director":
                         director_counts[cr["name"]] += 1
                     elif cr["role_type"] == "cast":

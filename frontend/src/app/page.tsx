@@ -31,7 +31,18 @@ export default function DashboardPage() {
     );
   }
   if (!data) {
-    return <div className="text-xs text-cyan-300">Synchronizing ORBIT telemetry...</div>;
+    return (
+      <div className="space-y-4 animate-pulse">
+        <div className="h-16 rounded-xl bg-slate-800/60 border border-slate-700/40" />
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="h-24 rounded-xl bg-slate-800/50" />
+          <div className="h-24 rounded-xl bg-slate-800/50" />
+          <div className="h-24 rounded-xl bg-slate-800/50" />
+          <div className="h-24 rounded-xl bg-slate-800/50" />
+        </div>
+        <div className="h-48 rounded-xl bg-slate-800/40" />
+      </div>
+    );
   }
 
   const k = data.kpis || {};

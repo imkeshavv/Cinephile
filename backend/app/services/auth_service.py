@@ -70,6 +70,7 @@ class AuthService:
             or self._load_or_create_local_secret()
         ).encode("utf-8")
         self._revoked_token_hashes: set[str] = set()
+        self._admin_configured: bool = False
         self._bootstrap_admin()
 
     def _load_or_create_local_secret(self) -> str:
@@ -99,12 +100,17 @@ class AuthService:
                 )
 
     def is_admin_configured(self) -> bool:
+        if self._admin_configured:
+            return True
         with self.db.transaction() as conn:
             row = self.db.fetchone(
                 conn,
                 "SELECT id, password_hash FROM users WHERE role = 'admin' AND is_active = 1 ORDER BY id ASC LIMIT 1",
             )
-            return bool(row and row.get("password_hash"))
+            configured = bool(row and row.get("password_hash"))
+            if configured:
+                self._admin_configured = True
+            return configured
 
     def setup_admin(self, username: str, password: str, display_name: str = "Boss") -> dict[str, Any]:
         if len(password) < 6:
@@ -131,6 +137,7 @@ class AuthService:
                     (username.strip(), display_name.strip() or "Boss", pw_hash),
                 )
         token = self._issue_token({"sub": str(uid), "role": "admin", "display_name": display_name.strip() or "Boss"})
+        self._admin_configured = True
         self.log_audit(uid, "admin", display_name.strip() or "Boss", "admin_setup")
         return {"access_token": token, "token_type": "bearer", "role": "admin", "display_name": display_name.strip() or "Boss"}
 

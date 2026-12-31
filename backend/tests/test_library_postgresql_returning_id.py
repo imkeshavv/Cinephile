@@ -119,3 +119,80 @@ class LibraryPostgresReturningIdTests(unittest.TestCase):
         self.assertEqual(len(executed_sql), 1)
         self.assertIn("RETURNING id", executed_sql[0])
         self.assertIn("%s", executed_sql[0])
+
+    def test_pg_pool_return_rollback_recovery_exhaustion_and_close(self):
+        db = self.c.db
+        mock_conn = MagicMock()
+        mock_conn.closed = 0
+        mock_pool = MagicMock()
+        mock_pool.getconn.return_value = mock_conn
+
+        orig_is_sqlite = db.is_sqlite
+        orig_pool = db._pg_pool
+        try:
+            db.is_sqlite = False
+            db._pg_pool = mock_pool
+
+            # 1. Normal transaction commits and returns connection without closing
+            with db.transaction() as conn:
+                self.assertIs(conn, mock_conn)
+            mock_conn.commit.assert_called_once()
+            mock_pool.putconn.assert_called_with(mock_conn, close=False)
+
+            # 2. Exception triggers rollback and returns connection with close=True
+            mock_pool.putconn.reset_mock()
+            with self.assertRaises(ValueError):
+                with db.transaction():
+                    raise ValueError("boom")
+            mock_conn.rollback.assert_called_once()
+            mock_pool.putconn.assert_called_with(mock_conn, close=True)
+
+            # 3. Closed connection from pool is discarded and replaced
+            closed_conn = MagicMock()
+            closed_conn.closed = 1
+            fresh_conn = MagicMock()
+            fresh_conn.closed = 0
+            mock_pool.getconn.side_effect = [closed_conn, fresh_conn]
+            mock_pool.putconn.reset_mock()
+            got = db._connect()
+            self.assertIs(got, fresh_conn)
+            mock_pool.putconn.assert_called_with(closed_conn, close=True)
+
+            # 4. Transient pool exhaustion retries and succeeds
+            mock_pool.getconn.side_effect = [RuntimeError("connection pool exhausted"), fresh_conn]
+            got2 = db._connect()
+            self.assertIs(got2, fresh_conn)
+
+            # 5. Shutdown closes pool
+            db.close_pool()
+            mock_pool.closeall.assert_called_once()
+            self.assertIsNone(db._pg_pool)
+        finally:
+            db.is_sqlite = orig_is_sqlite
+            db._pg_pool = orig_pool
+
+    def test_concurrent_reads_and_008_indexes_present(self):
+        import concurrent.futures
+
+        with self.c.db.transaction() as conn:
+            idxs = {
+                r["name"]
+                for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+            }
+        for expected in (
+            "idx_library_user_updated",
+            "idx_library_user_added",
+            "idx_watch_progress_user_watched",
+            "idx_ratings_user_title",
+            "idx_title_credits_title_role",
+        ):
+            self.assertIn(expected, idxs)
+
+        self.c.library.create_title({"media_type": "movie", "title": "Concurrent Movie", "release_year": 2020})
+
+        def read_once(_):
+            return self.c.library.list_library(page_size=10)["total"]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(read_once, range(12)))
+        self.assertEqual(results, [1] * 12)

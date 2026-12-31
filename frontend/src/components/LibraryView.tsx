@@ -1,5 +1,5 @@
 "use client";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { Grid, List as ListIcon, Plus, Search } from "lucide-react";
 import { api } from "@/lib/api";
@@ -22,9 +22,12 @@ export function LibraryView({ heading, mediaType, watchlistOnly }: LibraryViewPr
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [genre, setGenre] = useState("");
   const [status, setStatus] = useState("");
   const [sortBy, setSortBy] = useState("updated_at");
+  const [filtersReady, setFiltersReady] = useState(false);
+  const reqIdRef = useRef(0);
   const [importOpen, setImportOpen] = useState(false);
   const [importQuery, setImportQuery] = useState("");
   const [manualYear, setManualYear] = useState("");
@@ -32,37 +35,56 @@ export function LibraryView({ heading, mediaType, watchlistOnly }: LibraryViewPr
   const [importFeedback, setImportFeedback] = useState("");
 
   const load = async () => {
+    const myId = ++reqIdRef.current;
     setLoading(true);
     try {
       const res = await api.listTitles({
         media_type: mediaType,
         watchlist_only: watchlistOnly || undefined,
         status: status || undefined,
-        search: search || undefined,
+        search: debouncedSearch || undefined,
         genre: genre || undefined,
         sort_by: sortBy
       });
+      if (myId !== reqIdRef.current) return;
       setItems(res.items || []);
       setTotal(res.total || 0);
     } finally {
-      setLoading(false);
+      if (myId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
-    load();
-  }, [mediaType, watchlistOnly, status, sortBy, search, genre]);
-
-  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    setSearch(params.get("search") || "");
-    setGenre(params.get("genre") || "");
-    const onSearch = (event: Event) => setSearch((event as CustomEvent<{ query: string }>).detail.query);
+    const initialSearch = params.get("search") || "";
+    const initialGenre = params.get("genre") || "";
+    setSearch(initialSearch);
+    setDebouncedSearch(initialSearch);
+    setGenre(initialGenre);
+    setFiltersReady(true);
+    const onSearch = (event: Event) => {
+      const q = (event as CustomEvent<{ query: string }>).detail.query;
+      setSearch(q);
+      setDebouncedSearch(q);
+    };
     const onFilter = (event: Event) => setGenre((event as CustomEvent<{ genre: string }>).detail.genre);
     window.addEventListener("cinephile:search", onSearch);
     window.addEventListener("cinephile:filter", onFilter);
     return () => { window.removeEventListener("cinephile:search", onSearch); window.removeEventListener("cinephile:filter", onFilter); };
   }, []);
+
+  useEffect(() => {
+    if (!filtersReady) return;
+    const t = window.setTimeout(() => setDebouncedSearch(search), 300);
+    return () => window.clearTimeout(t);
+  }, [search, filtersReady]);
+
+  useEffect(() => {
+    if (!filtersReady) return;
+    load();
+  }, [filtersReady, mediaType, watchlistOnly, status, sortBy, debouncedSearch, genre]);
 
   const handleImport = async (e: React.FormEvent) => {
     e.preventDefault();

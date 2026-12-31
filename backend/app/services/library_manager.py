@@ -620,20 +620,31 @@ class LibraryManager:
             )
 
             items = []
+            title_ids = [r["id"] for r in rows]
+            genres_by_tid: dict[int, list[dict[str, Any]]] = {tid: [] for tid in title_ids}
+            directors_by_tid: dict[int, list[str]] = {tid: [] for tid in title_ids}
+            if title_ids:
+                placeholders = ",".join("?" for _ in title_ids)
+                for g in self.db.fetchall(
+                    conn,
+                    f"SELECT tg.title_id, g.name, g.color_hex FROM genres g "
+                    f"JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id IN ({placeholders})",
+                    tuple(title_ids),
+                ):
+                    genres_by_tid[g["title_id"]].append({"name": g["name"], "color_hex": g["color_hex"]})
+                for d in self.db.fetchall(
+                    conn,
+                    f"SELECT tc.title_id, p.name FROM people p "
+                    f"JOIN title_credits tc ON tc.person_id = p.id "
+                    f"WHERE tc.title_id IN ({placeholders}) AND tc.role_type = 'director'",
+                    tuple(title_ids),
+                ):
+                    directors_by_tid[d["title_id"]].append(d["name"])
+
             for r in rows:
                 tid = r["id"]
-                genres = self.db.fetchall(
-                    conn,
-                    "SELECT g.name, g.color_hex FROM genres g JOIN title_genres tg ON tg.genre_id = g.id WHERE tg.title_id = ?",
-                    (tid,),
-                )
-                directors = self.db.fetchall(
-                    conn,
-                    "SELECT p.name FROM people p JOIN title_credits tc ON tc.person_id = p.id WHERE tc.title_id = ? AND tc.role_type = 'director'",
-                    (tid,),
-                )
-                r["genres"] = genres
-                r["directors"] = [d["name"] for d in directors]
+                r["genres"] = genres_by_tid.get(tid, [])
+                r["directors"] = directors_by_tid.get(tid, [])
                 r["is_favorite"] = bool(r["is_favorite"])
                 r["in_watchlist"] = bool(r["in_watchlist"])
                 r["in_pending"] = bool(r.get("in_pending"))

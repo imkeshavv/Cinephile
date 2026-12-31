@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -23,6 +25,8 @@ class DatabaseManager:
                 Path(self.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
         else:
             self.sqlite_path = ""
+        self._pg_pool: Any = None
+        self._pg_pool_lock = threading.Lock()
         self.engine, self.SessionLocal = create_session_factory(database_url)
 
     def init_db(self) -> list[str]:
@@ -57,6 +61,25 @@ class DatabaseManager:
                     )
         return applied
 
+    def _get_pg_pool(self):
+        if self._pg_pool is not None:
+            return self._pg_pool
+        with self._pg_pool_lock:
+            if self._pg_pool is not None:
+                return self._pg_pool
+            import psycopg2  # type: ignore
+            import psycopg2.extras  # type: ignore
+            import psycopg2.pool  # type: ignore
+
+            self._pg_pool = psycopg2.pool.ThreadedConnectionPool(
+                minconn=1,
+                maxconn=10,
+                dsn=self.database_url,
+                cursor_factory=psycopg2.extras.RealDictCursor,
+                connect_timeout=10,
+            )
+            return self._pg_pool
+
     def _connect(self):
         if self.is_sqlite:
             conn = sqlite3.connect(self.sqlite_path, check_same_thread=False)
@@ -64,22 +87,55 @@ class DatabaseManager:
             conn.execute("PRAGMA foreign_keys = ON;")
             conn.execute("PRAGMA journal_mode = WAL;")
             return conn
-        import psycopg2  # type: ignore
-        import psycopg2.extras  # type: ignore
+        pool = self._get_pg_pool()
+        conn = None
+        for attempt in range(40):
+            try:
+                conn = pool.getconn()
+                break
+            except Exception as exc:
+                if "exhausted" in str(exc).lower() and attempt < 39:
+                    time.sleep(0.05)
+                    continue
+                raise
+        if getattr(conn, "closed", 0):
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
+        return conn
 
-        return psycopg2.connect(self.database_url, cursor_factory=psycopg2.extras.RealDictCursor)
+    def close_pool(self) -> None:
+        if self._pg_pool is not None:
+            with self._pg_pool_lock:
+                if self._pg_pool is not None:
+                    self._pg_pool.closeall()
+                    self._pg_pool = None
 
     @contextmanager
     def transaction(self) -> Iterator[Any]:
         conn = self._connect()
+        broken = False
         try:
             yield conn
             conn.commit()
         except Exception:
-            conn.rollback()
+            broken = True
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             raise
         finally:
-            conn.close()
+            if self.is_sqlite:
+                conn.close()
+            else:
+                pool = self._pg_pool
+                if pool is not None:
+                    pool.putconn(conn, close=bool(getattr(conn, "closed", 0) or broken))
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
 
     def _adapt_sql(self, sql: str) -> str:
         if self.is_sqlite:
