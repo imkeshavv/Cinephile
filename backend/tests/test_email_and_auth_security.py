@@ -376,3 +376,51 @@ class OrbitEmailAndAuthSecurityTests(unittest.TestCase):
         payload = mock_post.call_args.kwargs["json"]
         self.assertEqual(payload["to"], "nodemail@example.com")
         self.assertRegex(payload["subject"], r"^\d{6} is your ORBIT verification code$")
+
+    def test_mail_url_async_httpx_sender_and_failure_logging(self):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        env = {
+            "MAIL_URL": "https://orbit.vercel.app/api/send-otp",
+            "MAIL_SECRET": "super_mail_secret_xyz",
+            "NEXTJS_EMAIL_API_URL": "",
+            "RESEND_API_KEY": "",
+            "SMTP_HOST": "",
+        }
+        with patch.dict(os.environ, env, clear=False), patch("httpx.AsyncClient.post", return_value=mock_resp) as mock_async_post:
+            res = self.client.post(
+                "/api/auth/register/send-otp",
+                json={
+                    "username": "mailurluser",
+                    "email": "mailurl@example.com",
+                    "password": "Password123",
+                    "confirm_password": "Password123",
+                },
+            )
+        self.assertEqual(res.status_code, 200)
+        mock_async_post.assert_called_once()
+        self.assertEqual(mock_async_post.call_args.args[0], "https://orbit.vercel.app/api/send-otp")
+        self.assertEqual(mock_async_post.call_args.kwargs["headers"]["x-mail-secret"], "super_mail_secret_xyz")
+        body = mock_async_post.call_args.kwargs["json"]
+        self.assertEqual(set(body.keys()), {"to", "otp"})
+        self.assertEqual(body["to"], "mailurl@example.com")
+        self.assertRegex(body["otp"], r"^\d{6}$")
+
+        # Failure returns 503 and logs cause without secrets or OTP
+        mock_fail = MagicMock()
+        mock_fail.status_code = 502
+        with patch.dict(os.environ, env, clear=False), patch("httpx.AsyncClient.post", return_value=mock_fail):
+            with self.assertLogs("orbit.auth", level=logging.ERROR) as cm:
+                res_fail = self.client.post(
+                    "/api/auth/register/send-otp",
+                    json={
+                        "username": "mailurlfail",
+                        "email": "mailurlfail@example.com",
+                        "password": "Password123",
+                        "confirm_password": "Password123",
+                    },
+                )
+        self.assertEqual(res_fail.status_code, 503)
+        logs = "\n".join(cm.output)
+        self.assertIn("MAIL_URL returned status=502", logs)
+        self.assertNotIn("super_mail_secret_xyz", logs)

@@ -1,6 +1,7 @@
 """Authentication, authorization (Admin & Guest), and security audit service for ORBIT."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -639,7 +640,33 @@ class AuthService:
             "Email service is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS (Gmail App Password) or RESEND_API_KEY."
         )
 
+    async def _post_otp_to_mail_url(self, to_email: str, otp_code: str) -> None:
+        mail_url = os.getenv("MAIL_URL", "").strip()
+        mail_secret = os.getenv("MAIL_SECRET", "").strip()
+        if not mail_secret:
+            logger.error("[ORBIT:EMAIL] MAIL_URL is set but MAIL_SECRET is missing.")
+            raise RuntimeError("Email delivery is not configured properly.")
+        import httpx
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(
+                    mail_url,
+                    headers={"x-mail-secret": mail_secret, "Content-Type": "application/json"},
+                    json={"to": to_email, "otp": otp_code},
+                )
+            if resp.status_code >= 300:
+                logger.error("[ORBIT:EMAIL] MAIL_URL returned status=%s", resp.status_code)
+                raise RuntimeError("Failed to deliver verification email. Please try again later.")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            logger.error("[ORBIT:EMAIL] MAIL_URL request failed: %s", exc)
+            raise RuntimeError("Failed to deliver verification email. Please try again later.") from exc
+
     def _send_verification_email(self, to_email: str, otp_code: str) -> None:
+        if os.getenv("MAIL_URL", "").strip():
+            asyncio.run(self._post_otp_to_mail_url(to_email, otp_code))
+            return
         subject = f"{otp_code} is your ORBIT verification code"
         body = (
             "Hi,\n\n"
@@ -660,6 +687,9 @@ class AuthService:
         self._send_email(to_email, subject, body, html_body, context_label="Verification email")
 
     def _send_login_otp_email(self, to_email: str, otp_code: str) -> None:
+        if os.getenv("MAIL_URL", "").strip():
+            asyncio.run(self._post_otp_to_mail_url(to_email, otp_code))
+            return
         subject = f"{otp_code} is your ORBIT login code"
         body = (
             "Hi,\n\n"
