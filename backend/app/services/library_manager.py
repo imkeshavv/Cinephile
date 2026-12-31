@@ -36,8 +36,7 @@ class LibraryManager:
         if row:
             return int(row["id"])
         color = GENRE_COLORS.get(name, "#4b5563")
-        cur = self.db.execute(conn, "INSERT INTO genres (name, color_hex) VALUES (?, ?)", (name, color))
-        return int(cur.lastrowid)
+        return self.db.insert_returning_id(conn, "INSERT INTO genres (name, color_hex) VALUES (?, ?)", (name, color))
 
     def _ensure_person(self, conn: Any, name: str, dept: str | None = None, tmdb_id: str | None = None) -> int:
         row = self.db.fetchone(
@@ -47,12 +46,11 @@ class LibraryManager:
         )
         if row:
             return int(row["id"])
-        cur = self.db.execute(
+        return self.db.insert_returning_id(
             conn,
             "INSERT INTO people (name, known_for_department, external_tmdb_id) VALUES (?, ?, ?)",
             (name, dept, tmdb_id),
         )
-        return int(cur.lastrowid)
 
     def find_duplicate(
         self,
@@ -137,7 +135,7 @@ class LibraryManager:
                 slug = f"{base_slug}-{suffix}"
                 suffix += 1
 
-            cur = self.db.execute(
+            title_id = self.db.insert_returning_id(
                 conn,
                 """
                 INSERT INTO titles (
@@ -175,7 +173,6 @@ class LibraryManager:
                     payload.get("source_confidence", 1.0),
                 ),
             )
-            title_id = int(cur.lastrowid)
 
             for prov, eid in (payload.get("external_ids") or {}).items():
                 self.db.execute(
@@ -203,7 +200,7 @@ class LibraryManager:
 
             for s in payload.get("seasons") or []:
                 eps = s.get("episodes") or []
-                s_cur = self.db.execute(
+                season_id = self.db.insert_returning_id(
                     conn,
                     "INSERT INTO seasons (title_id, season_number, name, overview, air_date, poster_url, episode_count) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -217,7 +214,6 @@ class LibraryManager:
                         len(eps),
                     ),
                 )
-                season_id = int(s_cur.lastrowid)
                 for ep in eps:
                     self.db.execute(
                         conn,
@@ -416,7 +412,7 @@ class LibraryManager:
                         (len(eps), s.get("air_date"), season_id),
                     )
                 else:
-                    s_cur = self.db.execute(
+                    season_id = self.db.insert_returning_id(
                         conn,
                         "INSERT INTO seasons (title_id, season_number, name, overview, air_date, poster_url, episode_count) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -430,7 +426,6 @@ class LibraryManager:
                             len(eps),
                         ),
                     )
-                    season_id = int(s_cur.lastrowid)
                 for ep in eps:
                     enum = int(ep["episode_number"])
                     existing_ep = self.db.fetchone(
@@ -816,12 +811,12 @@ class LibraryManager:
     def create_custom_list(self, name: str, description: str | None = None, user_id: int | None = None) -> dict[str, Any]:
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
-            cur = self.db.execute(
+            list_id = self.db.insert_returning_id(
                 conn,
                 "INSERT INTO custom_lists (user_id, name, description) VALUES (?, ?, ?)",
                 (uid, name.strip(), description),
             )
-            row = self.db.fetchone(conn, "SELECT * FROM custom_lists WHERE id = ?", (cur.lastrowid,))
+            row = self.db.fetchone(conn, "SELECT * FROM custom_lists WHERE id = ?", (list_id,))
         return row or {}
 
     def list_custom_lists(self, user_id: int | None = None) -> list[dict[str, Any]]:

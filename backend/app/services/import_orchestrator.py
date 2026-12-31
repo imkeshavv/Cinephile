@@ -224,7 +224,7 @@ class ImportOrchestrator:
 
         with self.db.transaction() as conn:
             uid = user_id or self.db.get_default_user_id(conn)
-            cur = self.db.execute(
+            job_id = self.db.insert_returning_id(
                 conn,
                 """
                 INSERT INTO import_jobs (
@@ -234,7 +234,6 @@ class ImportOrchestrator:
                 """,
                 (uid, filename, len(rows), dup_count, ambiguous_count, error_count, json.dumps(preview_items)),
             )
-            job_id = int(cur.lastrowid)
 
         return {
             "job_id": job_id,
